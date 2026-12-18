@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Headphones, Pause, Play, Volume2, Waves, X } from 'lucide-react'
-import type { MediaServiceApi, MediaTrack, RouteTarget } from '@workbench/sdk'
+import type { MediaServiceApi, MediaTrack, RouteTarget, SynthPreset } from '@workbench/sdk'
 
 const MediaCtx = createContext<MediaServiceApi | null>(null)
 
@@ -17,7 +17,7 @@ interface SynthHandle {
 
 function createProceduralAmbient(
   audioCtx: AudioContext,
-  preset: 'rain' | 'waves' | 'focus-tone',
+  preset: SynthPreset,
   initialGain: number,
 ): SynthHandle {
   const gainNode = audioCtx.createGain()
@@ -52,19 +52,31 @@ function createProceduralAmbient(
     }
   }
 
-  // Pink-ish filtered noise for rain / ocean waves
   const bufferSize = audioCtx.sampleRate * 2
   const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate)
   const output = noiseBuffer.getChannelData(0)
-  let b0 = 0
-  let b1 = 0
-  let b2 = 0
-  for (let i = 0; i < bufferSize; i++) {
-    const white = Math.random() * 2 - 1
-    b0 = 0.99765 * b0 + white * 0.099046
-    b1 = 0.963 * b1 + white * 0.2965164
-    b2 = 0.57 * b2 + white * 1.0526913
-    output[i] = (b0 + b1 + b2 + white * 0.1848) * 0.05
+  if (preset === 'white') {
+    for (let i = 0; i < bufferSize; i++) {
+      output[i] = (Math.random() * 2 - 1) * 0.14
+    }
+  } else if (preset === 'brown') {
+    let last = 0
+    for (let i = 0; i < bufferSize; i++) {
+      const white = Math.random() * 2 - 1
+      last = (last + 0.02 * white) / 1.02
+      output[i] = last * 0.45
+    }
+  } else {
+    let b0 = 0
+    let b1 = 0
+    let b2 = 0
+    for (let i = 0; i < bufferSize; i++) {
+      const white = Math.random() * 2 - 1
+      b0 = 0.99765 * b0 + white * 0.099046
+      b1 = 0.963 * b1 + white * 0.2965164
+      b2 = 0.57 * b2 + white * 1.0526913
+      output[i] = (b0 + b1 + b2 + white * 0.1848) * 0.05
+    }
   }
 
   const whiteNoise = audioCtx.createBufferSource()
@@ -73,7 +85,7 @@ function createProceduralAmbient(
 
   const filter = audioCtx.createBiquadFilter()
   filter.type = 'lowpass'
-  filter.frequency.value = preset === 'waves' ? 420 : 1150
+  filter.frequency.value = preset === 'waves' ? 420 : preset === 'brown' ? 520 : preset === 'white' ? 3200 : 1150
 
   let lfo: OscillatorNode | null = null
   if (preset === 'waves') {
@@ -135,6 +147,7 @@ export function MediaProvider({
   const [mainStatus, setMainStatus] = useState<'idle' | 'loading' | 'playing' | 'paused' | 'error'>('idle')
   const [ambientTrack, setAmbientTrack] = useState<MediaTrack | null>(null)
   const [ambientPlaying, setAmbientPlaying] = useState(false)
+  const [ambientVolume, setAmbientVolumeState] = useState(0.65)
   const [autoDuck, setAutoDuck] = useState(true)
   const [volume, setVolumeState] = useState(0.8)
 
@@ -176,10 +189,12 @@ export function MediaProvider({
     }
   }, [storagePrefix])
 
+  const ducked = Boolean(ambientTrack && ambientPlaying && autoDuck && mainStatus === 'playing')
+
   // Apply real-time Auto-Ducking to ambient channel whenever mainStatus === 'playing'
   useEffect(() => {
     const duckFactor = autoDuck && mainStatus === 'playing' ? 0.28 : 1.0
-    const targetVol = Math.max(0, Math.min(1, volume * duckFactor))
+    const targetVol = Math.max(0, Math.min(1, ambientVolume * volume * duckFactor))
     if (ambientAudioRef.current) {
       ambientAudioRef.current.volume = targetVol
     }
@@ -200,7 +215,7 @@ export function MediaProvider({
         0.08,
       )
     }
-  }, [autoDuck, mainStatus, volume])
+  }, [ambientVolume, autoDuck, mainStatus, volume])
 
   const stopMainInternal = useCallback(() => {
     if (mainAudioRef.current) {
@@ -221,7 +236,7 @@ export function MediaProvider({
 
       if (track.synthPreset || !track.src) {
         const ctx = ensureAudioContext()
-        const preset = track.synthPreset === 'waves' ? 'waves' : track.synthPreset === 'rain' ? 'rain' : 'focus-tone'
+        const preset: SynthPreset = track.synthPreset || 'focus-tone'
         mainSynthRef.current = createProceduralAmbient(ctx, preset, volume)
         setMainStatus('playing')
       } else {
@@ -301,11 +316,11 @@ export function MediaProvider({
       stopAmbient()
       setAmbientTrack(track)
       const duckFactor = autoDuck && mainStatus === 'playing' ? 0.28 : 1.0
-      const targetVol = Math.max(0.01, volume * duckFactor)
+      const targetVol = Math.max(0.01, ambientVolume * volume * duckFactor)
 
       if (track.synthPreset || !track.src) {
         const ctx = ensureAudioContext()
-        const preset = track.synthPreset === 'waves' ? 'waves' : 'rain'
+        const preset: SynthPreset = track.synthPreset || 'rain'
         ambientSynthRef.current = createProceduralAmbient(ctx, preset, targetVol)
         setAmbientPlaying(true)
       } else {
@@ -321,8 +336,12 @@ export function MediaProvider({
           .catch(() => setAmbientPlaying(false))
       }
     },
-    [autoDuck, ensureAudioContext, mainStatus, stopAmbient, volume],
+    [ambientVolume, autoDuck, ensureAudioContext, mainStatus, stopAmbient, volume],
   )
+
+  const setAmbientVolume = useCallback((v: number) => {
+    setAmbientVolumeState(Math.max(0, Math.min(1, v)))
+  }, [])
 
   const playSfx = useCallback(
     (preset: 'chime' | 'done' = 'chime') => {
@@ -346,7 +365,9 @@ export function MediaProvider({
       mainStatus,
       ambientTrack,
       ambientPlaying,
+      ambientVolume,
       autoDuck,
+      ducked,
       volume,
       playMain,
       toggleMain,
@@ -354,6 +375,7 @@ export function MediaProvider({
       closeMain,
       playAmbient,
       stopAmbient,
+      setAmbientVolume,
       setAutoDuck,
       playSfx,
       setVolume,
@@ -361,14 +383,17 @@ export function MediaProvider({
     [
       ambientPlaying,
       ambientTrack,
+      ambientVolume,
       autoDuck,
       closeMain,
+      ducked,
       mainStatus,
       mainTrack,
       pauseMain,
       playAmbient,
       playMain,
       playSfx,
+      setAmbientVolume,
       stopAmbient,
       toggleMain,
       volume,
@@ -467,7 +492,7 @@ export function MediaProvider({
               <div>
                 <div style={{ fontSize: 12.5, fontWeight: 600 }}>{ambientTrack.title}</div>
                 <div style={{ fontSize: 11, color: 'var(--color-muted)' }}>
-                  环境轨{autoDuck && mainStatus === 'playing' ? ' · 自动闪避 28%' : ''}
+                  环境轨{ducked ? ' · 自动闪避 28%' : ''}
                 </div>
               </div>
               <button

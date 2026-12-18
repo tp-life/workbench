@@ -35,12 +35,13 @@ export interface RouteTarget {
 // ---------------- Global 3-Track Media Service ----------------
 
 export type MediaChannel = 'main' | 'ambient' | 'sfx'
+export type SynthPreset = 'rain' | 'brown' | 'white' | 'waves' | 'chime' | 'focus-tone'
 
 export interface MediaTrack {
   id: string
   src?: string
-  /** Optional built-in WebAudio procedural generator ("rain" | "forest" | "waves" | "chime") so demos & timers work offline. */
-  synthPreset?: 'rain' | 'waves' | 'chime' | 'focus-tone'
+  /** Optional built-in WebAudio procedural generator ("rain" | "brown" | "white" | "waves" | "focus-tone") so demos & timers work offline. */
+  synthPreset?: SynthPreset
   title: string
   subtitle?: string
   artist?: string
@@ -54,7 +55,9 @@ export interface MediaServiceApi {
   mainStatus: 'idle' | 'loading' | 'playing' | 'paused' | 'error'
   ambientTrack: MediaTrack | null
   ambientPlaying: boolean
+  ambientVolume: number
   autoDuck: boolean
+  ducked: boolean
   volume: number
   playMain(track: MediaTrack, opts?: { startAt?: number }): void
   toggleMain(): void
@@ -62,6 +65,7 @@ export interface MediaServiceApi {
   closeMain(): void
   playAmbient(track: MediaTrack): void
   stopAmbient(): void
+  setAmbientVolume(v: number): void
   setAutoDuck(enabled: boolean): void
   playSfx(preset?: 'chime' | 'done'): void
   setVolume(v: number): void
@@ -73,6 +77,7 @@ export interface ConfirmOptions {
   title: string
   description: string
   impacts?: string[]
+  impactTitle?: string
   extraCheck?: { label: string; riskHint?: string; defaultChecked?: boolean }
   confirmLabel?: string
   tone?: 'primary' | 'danger'
@@ -83,6 +88,7 @@ export interface HostUIApi {
   openDrawer(opts: {
     title: string
     subtitle?: string
+    width?: number
     render: (props: { close: () => void }) => ReactNode
   }): CleanupFn
   toast(opts: { tone?: 'ok' | 'info' | 'warn' | 'error'; message: string }): void
