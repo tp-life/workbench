@@ -1,0 +1,316 @@
+package workbench
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/tp-life/dashbord/pkg/workbench/broker"
+	"github.com/tp-life/dashbord/pkg/workbench/core"
+	"github.com/tp-life/dashbord/pkg/workbench/crypto"
+	"github.com/tp-life/dashbord/pkg/workbench/datadir"
+	"github.com/tp-life/dashbord/pkg/workbench/events"
+	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/dashbord/pkg/workbench/workspace"
+)
+
+type Option func(*options)
+
+type options struct {
+	parentPID   int
+	masterKeyFD int
+	extraBlocks []module.HomeBlockSpec
+}
+
+// WithParentPID instructs the host process to shut down gracefully if parentPID exits (used by Tauri desktop shells).
+func WithParentPID(pid int) Option {
+	return func(o *options) { o.parentPID = pid }
+}
+
+// WithMasterKeyFD reads the 32-byte master key from an inherited pipe fd instead of master.key on disk.
+func WithMasterKeyFD(fd int) Option {
+	return func(o *options) { o.masterKeyFD = fd }
+}
+
+// WithExtraHomeBlocks registers declarative home blocks from a distro.json manifest.
+func WithExtraHomeBlocks(blocks ...module.HomeBlockSpec) Option {
+	return func(o *options) { o.extraBlocks = append(o.extraBlocks, blocks...) }
+}
+
+// App is an assembled, isolated Workbench Host Kernel instance ready to register modules and serve HTTP.
+type App struct {
+	brand   *ResolvedBrand
+	dirLock *datadir.Lock
+	cipher  *crypto.Cipher
+	store   *store.Store
+	bus     *events.Bus
+	broker  *broker.Broker
+	mods    []module.Module
+	opts    options
+
+	server *core.Server
+}
+
+// New initializes a branded, directory-locked Workbench application with its own master key and Kernel Store.
+func New(cfg BrandConfig, opts ...Option) (*App, error) {
+	var o options
+	o.masterKeyFD = -1
+	for _, fn := range opts {
+		fn(&o)
+	}
+
+	resolved, err := cfg.Resolve()
+	if err != nil {
+		return nil, err
+	}
+
+	lock, holder, err := datadir.Acquire(resolved.DataDir, resolved.LockFileName, datadir.Holder{
+		AppID:   resolved.AppID,
+		PID:     os.Getpid(),
+		Addr:    resolved.ListenAddr,
+		Version: resolved.Version,
+	})
+	if errors.Is(err, datadir.ErrLocked) {
+		if holder != nil {
+			return nil, fmt.Errorf("%w (app=%s, pid=%d, addr=http://%s)", err, resolved.AppID, holder.PID, holder.Addr)
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock data dir %s: %w", resolved.DataDir, err)
+	}
+
+	var cip *crypto.Cipher
+	if o.masterKeyFD >= 0 {
+		key, rerr := readSecretFD(o.masterKeyFD, 32)
+		if rerr == nil {
+			cip, rerr = crypto.FromKey(key)
+			clear(key)
+		}
+		if rerr != nil {
+			lock.Release()
+			return nil, fmt.Errorf("read master key from fd %d: %w", o.masterKeyFD, rerr)
+		}
+	} else {
+		cip, err = crypto.LoadOrCreate(resolved.KeyPath)
+		if err != nil {
+			lock.Release()
+			return nil, fmt.Errorf("init master key: %w", err)
+		}
+	}
+
+	st, err := store.Open(resolved.DBPath, cip)
+	if err != nil {
+		lock.Release()
+		return nil, fmt.Errorf("open kernel store: %w", err)
+	}
+
+	bus := events.New()
+	bus.Tap(func(ev events.Event) {
+		if !ev.Persist && ev.Summary == "" {
+			return
+		}
+		if ev.Persist {
+			linkStr := ""
+			if ev.Link != nil {
+				if b, jerr := json.Marshal(ev.Link); jerr == nil {
+					linkStr = string(b)
+				}
+			}
+			_ = st.AppendActivity(ev.Type, ev.Source, ev.Severity, ev.Summary, ev.Detail, linkStr)
+		}
+	})
+
+	app := &App{
+		brand:   resolved,
+		dirLock: lock,
+		cipher:  cip,
+		store:   st,
+		bus:     bus,
+		opts:    o,
+	}
+	app.broker = broker.New(
+		func(id string) bool {
+			if app.server == nil {
+				return true
+			}
+			return app.server.IsModuleEnabled(id)
+		},
+		func() bool {
+			return !resolved.IsServer() || resolved.AllowExec
+		},
+	)
+	return app, nil
+}
+
+func (a *App) Brand() *ResolvedBrand  { return a.brand }
+func (a *App) DB() *sql.DB            { return a.store.DB() }
+func (a *App) Store() *store.Store    { return a.store }
+func (a *App) Cipher() *crypto.Cipher { return a.cipher }
+func (a *App) Events() *events.Bus    { return a.bus }
+func (a *App) Broker() *broker.Broker { return a.broker }
+
+// Register attaches one or more feature modules, immediately applying any module-scoped SQLite
+// migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.
+func (a *App) Register(mods ...module.Module) error {
+	for _, m := range mods {
+		if mig, ok := m.(module.Migrator); ok {
+			if err := a.store.MigrateModule(m.ID(), mig.Migrations()); err != nil {
+				return err
+			}
+		}
+		man := module.Describe(m)
+		for _, sl := range man.Slots {
+			a.broker.RegisterSlot(m.ID(), sl)
+		}
+		for _, item := range man.SlotItems {
+			a.broker.ContributeSlot(m.ID(), item)
+		}
+		a.mods = append(a.mods, m)
+	}
+	return nil
+}
+
+// BuildHandler finalizes the Workspace Home Engine and returns the root HTTP handler (useful for httptest).
+func (a *App) BuildHandler() http.Handler {
+	if a.server == nil {
+		ws := workspace.New(a.store, func(id string) bool {
+			if a.server == nil {
+				return true
+			}
+			return a.server.IsModuleEnabled(id)
+		}, a.mods...)
+		if len(a.opts.extraBlocks) > 0 {
+			ws.SetExtraBlocks(a.opts.extraBlocks...)
+		}
+		srv := core.New(core.BrandInfo{
+			AppID:         a.brand.AppID,
+			AppName:       a.brand.AppName,
+			Tagline:       a.brand.Tagline,
+			Version:       a.brand.Version,
+			SessionCookie: a.brand.SessionCookie,
+			StoragePrefix: a.brand.StoragePrefix,
+			SyncPrefix:    a.brand.SyncPrefix,
+			PrimaryColor:  a.brand.PrimaryColor,
+			DefaultTheme:  a.brand.DefaultTheme,
+			LogoSVG:       a.brand.LogoSVG,
+			Profile:       a.brand.Profile,
+			AllowExec:     a.brand.AllowExec,
+			RequireAuth:   a.brand.RequireAuth(),
+			DataDir:       a.brand.DataDir,
+		}, a.store, a.bus, a.broker, ws, a.mods...)
+		srv.AllowedHosts = a.brand.AllowedHosts
+		srv.WebFS = a.brand.WebFS
+		a.server = srv
+	}
+	return a.server.Router()
+}
+
+// Run starts active modules, binds the HTTP server, and blocks until ctx is cancelled.
+func (a *App) Run(ctx context.Context) error {
+	defer a.Close()
+
+	handler := a.BuildHandler()
+	for _, m := range a.mods {
+		if a.server.IsModuleEnabled(m.ID()) {
+			if lc, ok := m.(module.Lifecycle); ok {
+				lc.Start()
+			}
+		}
+	}
+
+	if tok := a.server.PrepareSetup(); tok != "" {
+		log.Printf("[%s] 尚未设置访问口令，首次登录请使用一次性初始化令牌：%s", a.brand.AppName, tok)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if a.opts.parentPID > 0 {
+		go watchParentPID(runCtx, a.opts.parentPID, cancel)
+	}
+
+	httpServer := &http.Server{
+		Addr:              a.brand.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	httpServer.RegisterOnShutdown(func() {
+		a.bus.Close()
+	})
+
+	go func() {
+		<-runCtx.Done()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = httpServer.Shutdown(shutCtx)
+	}()
+
+	log.Printf("%s (%s) %s 已启动 -> http://%s (数据目录: %s, 运行画像: %s)",
+		a.brand.AppName, a.brand.AppID, a.brand.Version, a.brand.ListenAddr, a.brand.DataDir, a.brand.Profile)
+
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// Close releases all module resources, closes the SSE bus and SQLite DB, and unlocks the data directory.
+func (a *App) Close() error {
+	if a.server != nil {
+		a.server.Close()
+	}
+	if a.bus != nil {
+		a.bus.Close()
+	}
+	var err error
+	if a.store != nil {
+		err = a.store.Close()
+		a.store = nil
+	}
+	if a.dirLock != nil {
+		a.dirLock.Release()
+		a.dirLock = nil
+	}
+	return err
+}
+
+func watchParentPID(ctx context.Context, pid int, stop context.CancelFunc) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		if os.Getppid() != pid {
+			stop()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func readSecretFD(fd, max int) ([]byte, error) {
+	f := os.NewFile(uintptr(fd), "secret-fd")
+	if f == nil {
+		return nil, fmt.Errorf("invalid fd %d", fd)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > max {
+		clear(data)
+		return nil, fmt.Errorf("secret exceeds %d bytes", max)
+	}
+	return data, nil
+}

@@ -1,0 +1,241 @@
+// Package events provides a business-agnostic asynchronous event bus and SSE stream hub for the
+// Workbench Host Kernel. Modules publish arbitrary domain events (e.g. "<module>.changed" or
+// activity notifications) without coupling to one another.
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	TypeTaskStarted       = "task.started"
+	TypeTaskProgress      = "task.progress"
+	TypeTaskFinished      = "task.finished"
+	TypePluginsChanged    = "plugins.changed"
+	TypePluginsKVChanged  = "plugins.kv_changed"
+	TypeModuleDataChanged = "module_data.changed"
+	TypeFeaturesChanged   = "features.changed"
+	TypeSyncStatus        = "sync.status"
+)
+
+const (
+	SeverityInfo  = "info"
+	SeverityOK    = "ok"
+	SeverityWarn  = "warn"
+	SeverityError = "error"
+)
+
+type Link struct {
+	Module string `json:"module"`
+	Tab    string `json:"tab,omitempty"`
+	Ref    string `json:"ref,omitempty"`
+}
+
+type Event struct {
+	Seq      int64     `json:"seq,omitempty"`
+	Type     string    `json:"type"`
+	Source   string    `json:"source"`
+	Summary  string    `json:"summary,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+	Severity string    `json:"severity,omitempty"`
+	Link     *Link     `json:"link,omitempty"`
+	Payload  any       `json:"payload,omitempty"`
+	Persist  bool      `json:"-"` // when true, persisted to the activity feed by the kernel hub
+	At       time.Time `json:"at"`
+}
+
+type Handler func(ctx context.Context, ev Event) (string, error)
+
+type subscription struct {
+	name    string
+	handler Handler
+}
+
+const (
+	ringCapacity   = 256
+	handlerTimeout = 30 * time.Second
+)
+
+type Bus struct {
+	seq     atomic.Int64
+	mu      sync.RWMutex
+	subs    map[string][]subscription
+	taps    []func(Event)
+	ring    []Event
+	clients map[chan Event]struct{}
+	closed  bool
+	wg      sync.WaitGroup
+}
+
+func New() *Bus {
+	return &Bus{
+		subs:    make(map[string][]subscription),
+		clients: make(map[chan Event]struct{}),
+	}
+}
+
+func (b *Bus) Tap(fn func(Event)) {
+	b.mu.Lock()
+	b.taps = append(b.taps, fn)
+	b.mu.Unlock()
+}
+
+func (b *Bus) Subscribe(eventType, subscriber string, h Handler) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.subs[eventType] = append(b.subs[eventType], subscription{name: subscriber, handler: h})
+}
+
+func (b *Bus) Publish(ev Event) {
+	if b == nil {
+		return
+	}
+	if ev.At.IsZero() {
+		ev.At = time.Now().UTC()
+	}
+	ev.Seq = b.seq.Add(1)
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.ring = append(b.ring, ev)
+	if len(b.ring) > ringCapacity {
+		b.ring = append([]Event(nil), b.ring[len(b.ring)-ringCapacity:]...)
+	}
+	subs := append([]subscription(nil), b.subs[ev.Type]...)
+	taps := append([]func(Event){}, b.taps...)
+	for ch := range b.clients {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	b.mu.Unlock()
+
+	for _, tap := range taps {
+		tap(ev)
+	}
+	for _, s := range subs {
+		b.wg.Add(1)
+		go func(s subscription) {
+			defer b.wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), handlerTimeout)
+			defer cancel()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[workbench/events] subscriber %s panic: %v", s.name, r)
+				}
+			}()
+			if _, err := s.handler(ctx, ev); err != nil {
+				log.Printf("[workbench/events] %s -> %s error: %v", ev.Type, s.name, err)
+			}
+		}(s)
+	}
+}
+
+// ServeSSE streams real-time events over /api/events/stream with Last-Event-ID replay.
+func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan Event, 64)
+	var replay []Event
+	lastID, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.clients[ch] = struct{}{}
+	if lastID > 0 {
+		for _, item := range b.ring {
+			if item.Seq > lastID {
+				replay = append(replay, item)
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		delete(b.clients, ch)
+		b.mu.Unlock()
+	}()
+
+	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+
+	writeEv := func(ev Event) bool {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return true
+		}
+		if ev.Type != "" {
+			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, raw); err != nil {
+				return false
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, raw); err != nil {
+				return false
+			}
+		}
+		flusher.Flush()
+		return true
+	}
+
+	for _, ev := range replay {
+		if !writeEv(ev) {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-ch:
+			if !open || !writeEv(ev) {
+				return
+			}
+		case <-ticker.C:
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (b *Bus) Close() {
+	b.mu.Lock()
+	if !b.closed {
+		b.closed = true
+		for ch := range b.clients {
+			close(ch)
+			delete(b.clients, ch)
+		}
+	}
+	b.mu.Unlock()
+	b.wg.Wait()
+}

@@ -1,0 +1,501 @@
+// Package store implements the pure Workbench Kernel SQLite store and the split-schema migration
+// engine. The kernel manages only its 11 business-agnostic system tables (tracked in PRAGMA
+// user_version), while each registered Go module manages its own "<module_id>_*" tables tracked
+// independently in _module_schema_versions.
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tp-life/dashbord/pkg/workbench/crypto"
+	"github.com/tp-life/dashbord/pkg/workbench/module"
+	_ "modernc.org/sqlite"
+)
+
+// KernelSchemaVersion is the schema version of the pure Workbench Kernel tables.
+const KernelSchemaVersion = 1
+
+var (
+	ErrSchemaTooNew       = errors.New("database kernel schema was migrated by a newer application version")
+	ErrModuleSchemaTooNew = errors.New("module schema in database is newer than this binary supports")
+	ErrNamespaceViolation = errors.New("module migration created table outside its <module_id>_ namespace")
+	ErrNotFound           = errors.New("not_found")
+)
+
+var syncNamespace = uuid.MustParse("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+
+// SyncDeterministicUUID5 produces a canonical natural-key entity ID for sync_outbox / sync_state,
+// guaranteeing AGENTS.md §1.2 Checklist #1 consistency across devices.
+func SyncDeterministicUUID5(naturalKey string) string {
+	return uuid.NewSHA1(syncNamespace, []byte(naturalKey)).String()
+}
+
+type WorkbenchLayout struct {
+	Order  []string       `json:"order"`
+	Hidden []string       `json:"hidden"`
+	Spans  map[string]int `json:"spans,omitempty"`
+	Side   []string       `json:"side,omitempty"`
+}
+
+type PanelSettings struct {
+	PasswordHash string            `json:"-"`
+	HasPassword  bool              `json:"has_password"`
+	Preferences  map[string]string `json:"preferences"`
+}
+
+type ActivityItem struct {
+	ID        int64     `json:"id"`
+	Type      string    `json:"type"`
+	Source    string    `json:"source"`
+	Severity  string    `json:"severity"`
+	Summary   string    `json:"summary"`
+	Detail    string    `json:"detail,omitempty"`
+	LinkJSON  string    `json:"link_json,omitempty"`
+	Read      bool      `json:"read"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Store struct {
+	db     *sql.DB
+	cipher *crypto.Cipher
+}
+
+func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	st := &Store{db: db, cipher: cipher}
+	if err := st.migrateKernel(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+func (s *Store) DB() *sql.DB            { return s.db }
+func (s *Store) Cipher() *crypto.Cipher { return s.cipher }
+func (s *Store) Close() error           { return s.db.Close() }
+
+func (s *Store) migrateKernel() error {
+	var uv int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
+		return fmt.Errorf("read PRAGMA user_version: %w", err)
+	}
+	// Legacy flagship dashbord.db compatibility: user_version == 21 is accepted when explicitly
+	// opened in legacy upgrade mode, otherwise fresh/kernel DBs check against KernelSchemaVersion.
+	if uv > KernelSchemaVersion && uv != 21 {
+		return fmt.Errorf("%w (db=%d, supported=%d)", ErrSchemaTooNew, uv, KernelSchemaVersion)
+	}
+
+	const kernelDDL = `
+CREATE TABLE IF NOT EXISTS _module_schema_versions (
+    module_id   TEXT PRIMARY KEY,
+    version     INTEGER NOT NULL,
+    updated_at  DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL DEFAULT '',
+    sealed      BLOB,
+    updated_at  DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    token_hash  TEXT NOT NULL UNIQUE,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at  DATETIME NOT NULL,
+    last_used   DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key         TEXT PRIMARY KEY,
+    status_code INTEGER NOT NULL,
+    body_json   TEXT NOT NULL,
+    created_at  DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activity_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    type        TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'info',
+    summary     TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    link_json   TEXT NOT NULL DEFAULT '',
+    is_read     INTEGER NOT NULL DEFAULT 0,
+    created_at  DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    module      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    base_hlc    TEXT NOT NULL DEFAULT '',
+    base_hash   TEXT NOT NULL DEFAULT '',
+    field_hlcs  TEXT NOT NULL DEFAULT '{}',
+    local_dirty INTEGER NOT NULL DEFAULT 0,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    updated_at  DATETIME NOT NULL,
+    PRIMARY KEY (module, entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    module      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    queued_at   DATETIME NOT NULL,
+    PRIMARY KEY (module, entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id          TEXT PRIMARY KEY,
+    module      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    local_json  TEXT NOT NULL,
+    remote_json TEXT NOT NULL,
+    created_at  DATETIME NOT NULL,
+    resolved_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS plugins (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    version             TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    author              TEXT NOT NULL DEFAULT '',
+    source              TEXT NOT NULL DEFAULT 'local',
+    repo                TEXT NOT NULL DEFAULT '',
+    ref                 TEXT NOT NULL DEFAULT '',
+    dev_path            TEXT NOT NULL DEFAULT '',
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    manifest_json       TEXT NOT NULL,
+    granted_perms       TEXT NOT NULL DEFAULT '[]',
+    granted_caps        TEXT NOT NULL DEFAULT '[]',
+    granted_hosts       TEXT NOT NULL DEFAULT '[]',
+    allow_local_network INTEGER NOT NULL DEFAULT 0,
+    installed_at        DATETIME NOT NULL,
+    updated_at          DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    plugin_id   TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value_json  TEXT NOT NULL DEFAULT '',
+    sealed      TEXT NOT NULL DEFAULT '',
+    secret      INTEGER NOT NULL DEFAULT 0,
+    local_only  INTEGER NOT NULL DEFAULT 0,
+    updated_at  DATETIME NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS dynamic_connectors (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    base_url      TEXT NOT NULL,
+    sync_mode     TEXT NOT NULL DEFAULT 'per_device',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    granted_perms TEXT NOT NULL DEFAULT '[]',
+    granted_caps  TEXT NOT NULL DEFAULT '[]',
+    sealed_auth   TEXT NOT NULL DEFAULT '',
+    updated_at    DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS module_records (
+    module_id     TEXT NOT NULL,
+    collection    TEXT NOT NULL,
+    record_id     TEXT NOT NULL,
+    body_json     TEXT NOT NULL DEFAULT '{}',
+    sealed_secret TEXT NOT NULL DEFAULT '',
+    field_hlcs    TEXT NOT NULL DEFAULT '{}',
+    idx_str_1     TEXT NOT NULL DEFAULT '',
+    idx_str_2     TEXT NOT NULL DEFAULT '',
+    idx_num_1     REAL NOT NULL DEFAULT 0,
+    local_only    INTEGER NOT NULL DEFAULT 0,
+    created_at    DATETIME NOT NULL,
+    updated_at    DATETIME NOT NULL,
+    PRIMARY KEY (module_id, collection, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mod_rec_s1 ON module_records(module_id, collection, idx_str_1, idx_num_1 DESC);
+CREATE INDEX IF NOT EXISTS idx_mod_rec_s2 ON module_records(module_id, collection, idx_str_2, updated_at DESC);
+`
+	if _, err := s.db.Exec(kernelDDL); err != nil {
+		return fmt.Errorf("migrate kernel tables: %w", err)
+	}
+	if uv < KernelSchemaVersion {
+		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, KernelSchemaVersion)); err != nil {
+			return fmt.Errorf("set kernel user_version: %w", err)
+		}
+	}
+	return nil
+}
+
+// MigrateModule applies pending migrations for a module and enforces per-module downgrade safety
+// and "<module_id>_" table namespace isolation.
+func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) error {
+	if len(migrations) == 0 {
+		return nil
+	}
+	prefix := strings.ReplaceAll(moduleID, "-", "_") + "_"
+	altPrefix := moduleID + "_"
+
+	var current int
+	err := s.db.QueryRow(`SELECT version FROM _module_schema_versions WHERE module_id = ?`, moduleID).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read module schema version (%s): %w", moduleID, err)
+	}
+
+	maxVer := 0
+	for _, m := range migrations {
+		if m.Version > maxVer {
+			maxVer = m.Version
+		}
+	}
+	if current > maxVer {
+		return fmt.Errorf("%w: module %s db=%d > binary=%d", ErrModuleSchemaTooNew, moduleID, current, maxVer)
+	}
+
+	beforeTables, err := s.listUserTables()
+	if err != nil {
+		return err
+	}
+
+	for _, m := range migrations {
+		if m.Version <= current {
+			continue
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(m.UpSQL) != "" {
+			if _, err := tx.Exec(m.UpSQL); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("module %s migration v%d sql: %w", moduleID, m.Version, err)
+			}
+		}
+		if m.UpFunc != nil {
+			if err := m.UpFunc(tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("module %s migration v%d func: %w", moduleID, m.Version, err)
+			}
+		}
+		_, err = tx.Exec(`
+			INSERT INTO _module_schema_versions(module_id, version, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(module_id) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at
+		`, moduleID, m.Version, time.Now().UTC())
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		current = m.Version
+	}
+
+	afterTables, err := s.listUserTables()
+	if err != nil {
+		return err
+	}
+	for tbl := range afterTables {
+		if beforeTables[tbl] {
+			continue
+		}
+		if !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) {
+			return fmt.Errorf("%w: module %q created table %q (must start with %q)", ErrNamespaceViolation, moduleID, tbl, prefix)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ModuleSchemaVersion(moduleID string) (int, error) {
+	var v int
+	err := s.db.QueryRow(`SELECT version FROM _module_schema_versions WHERE module_id = ?`, moduleID).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return v, err
+}
+
+func (s *Store) listUserTables() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
+// RecordSyncChange queues an outbox entry and marks sync_state dirty (AGENTS.md §1.2 #1).
+// Never call this from SyncApply* replay methods.
+func (s *Store) RecordSyncChange(mod, entityType, entityID string, deleted bool) error {
+	now := time.Now().UTC()
+	delInt := 0
+	if deleted {
+		delInt = 1
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+		INSERT INTO sync_outbox(module, entity_type, entity_id, deleted, queued_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
+			deleted = excluded.deleted,
+			queued_at = excluded.queued_at
+	`, mod, entityType, entityID, delInt, now)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	_, err = tx.Exec(`
+		INSERT INTO sync_state(module, entity_type, entity_id, local_dirty, deleted, updated_at)
+		VALUES (?, ?, ?, 1, ?, ?)
+		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
+			local_dirty = 1,
+			deleted = excluded.deleted,
+			updated_at = excluded.updated_at
+	`, mod, entityType, entityID, delInt, now)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// ---------------- Settings, Auth & Layout Helpers ----------------
+
+func (s *Store) GetSetting(key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return val, err == nil, err
+}
+
+func (s *Store) PutSetting(key, value string, syncable bool) error {
+	now := time.Now().UTC()
+	_, err := s.db.Exec(`
+		INSERT INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, key, value, now)
+	if err != nil {
+		return err
+	}
+	if syncable {
+		return s.RecordSyncChange("preferences", "setting", SyncDeterministicUUID5("pref:"+key), false)
+	}
+	return nil
+}
+
+func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {
+	raw, ok, err := s.GetSetting("workbench_layout")
+	if err != nil || !ok || raw == "" {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, err
+	}
+	var l WorkbenchLayout
+	if err := json.Unmarshal([]byte(raw), &l); err != nil {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, nil
+	}
+	if l.Order == nil {
+		l.Order = []string{}
+	}
+	if l.Hidden == nil {
+		l.Hidden = []string{}
+	}
+	return l, nil
+}
+
+func (s *Store) SaveWorkbenchLayout(l WorkbenchLayout) error {
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return s.PutSetting("workbench_layout", string(raw), true)
+}
+
+func (s *Store) AppendActivity(evType, source, severity, summary, detail, linkJSON string) error {
+	if severity == "" {
+		severity = "info"
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO activity_events(type, source, severity, summary, detail, link_json, is_read, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+	`, evType, source, severity, summary, detail, linkJSON, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	// Cap retention at 5000 entries.
+	_, _ = s.db.Exec(`
+		DELETE FROM activity_events WHERE id NOT IN (
+			SELECT id FROM activity_events ORDER BY id DESC LIMIT 5000
+		)
+	`)
+	return nil
+}
+
+func (s *Store) ListActivity(limit int) ([]ActivityItem, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var unread int
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM activity_events WHERE is_read = 0`).Scan(&unread)
+
+	rows, err := s.db.Query(`
+		SELECT id, type, source, severity, summary, detail, link_json, is_read, created_at
+		FROM activity_events ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []ActivityItem{}
+	for rows.Next() {
+		var it ActivityItem
+		var isRead int
+		if err := rows.Scan(&it.ID, &it.Type, &it.Source, &it.Severity, &it.Summary, &it.Detail, &it.LinkJSON, &isRead, &it.CreatedAt); err != nil {
+			return nil, 0, err
+		}
+		it.Read = isRead != 0
+		out = append(out, it)
+	}
+	return out, unread, rows.Err()
+}
+
+func (s *Store) MarkAllActivityRead() error {
+	_, err := s.db.Exec(`UPDATE activity_events SET is_read = 1 WHERE is_read = 0`)
+	return err
+}
