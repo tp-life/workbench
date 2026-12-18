@@ -1,0 +1,20 @@
+{
+  "brand": {
+    "app_id": "research-desk",
+    "app_name": "ResearchDesk",
+    "tagline": "零 Go 编译配置出的个人研究工作台发行版",
+    "version": "0.1.0",
+    "default_addr": "127.0.0.1:9628",
+    "primary_color": "#4f46e5",
+    "default_theme": "system"
+  },
+  "home_blocks": [
+    {
+      "id": "welcome-guide",
+      "title": "快速开始：接入你的第一个前端插件或外部连接器",
+      "description": "无需编写 Go 代码，直接通过 distro.json 定义独立数据目录 ~/.research-desk 与专属端口 9628",
+      "priority": 50,
+      "default_span": 12
+    }
+  ]
+}
