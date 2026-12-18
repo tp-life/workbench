@@ -1,0 +1,31 @@
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import '@workbench/ui/styles.css'
+import type { BrandPayload, WorkbenchModuleUI } from '@workbench/sdk'
+import { WorkbenchRoot } from './ShellApp'
+
+export { WorkbenchRoot } from './ShellApp'
+export { MediaProvider, useMedia } from './media'
+export { HostUIProvider, useHostUI } from './hostUI'
+export { WorkbenchBrokerRuntime } from './broker'
+
+export interface CreateWorkbenchOptions {
+  modules?: WorkbenchModuleUI[]
+  brandOverride?: Partial<BrandPayload>
+}
+
+export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
+  const modules = options.modules || []
+  return {
+    mount(selectorOrEl: string | HTMLElement = '#root') {
+      const target =
+        typeof selectorOrEl === 'string' ? document.querySelector<HTMLElement>(selectorOrEl) : selectorOrEl
+      if (!target) {
+        throw new Error(`Workbench mount target not found: ${String(selectorOrEl)}`)
+      }
+      const root = createRoot(target)
+      root.render(<WorkbenchRoot modules={modules} brandOverride={options.brandOverride} />)
+      return root
+    },
+  }
+}

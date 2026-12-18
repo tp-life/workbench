@@ -1,0 +1,1491 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  Bell,
+  Bookmark,
+  Boxes,
+  Columns2,
+  Command,
+  Compass,
+  Eye,
+  EyeOff,
+  Home,
+  Layers,
+  Lock,
+  LogOut,
+  Maximize2,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Radio,
+  Search,
+  Settings,
+  Sliders,
+  Sparkles,
+  Sun,
+  Timer,
+} from 'lucide-react'
+import { Card, Dialog, Drawer, EmptyState, Pill, StatGrid, Switch } from '@workbench/ui'
+import type {
+  BrandPayload,
+  CleanupFn,
+  CollectionClient,
+  RouteTarget,
+  Tone,
+  WorkbenchModuleContext,
+  WorkbenchModuleUI,
+} from '@workbench/sdk'
+import { HostUIProvider, useHostUI } from './hostUI'
+import { MediaProvider, useMedia } from './media'
+import { WorkbenchBrokerRuntime, type RemoteCapabilityInfo } from './broker'
+
+interface BackendSettingField {
+  key: string
+  type: 'text' | 'secret' | 'number' | 'boolean' | 'select'
+  label: string
+  description?: string
+  default?: any
+  options?: { value: string; label: string }[]
+}
+
+interface BackendManifest {
+  id: string
+  title: string
+  description?: string
+  kind: string
+  icon?: string
+  group?: string
+  enabled: boolean
+  state?: string
+  settings_schema?: BackendSettingField[]
+  capabilities?: { id: string; title: string; effect?: string }[]
+  slots?: { id: string; title: string; kind: string }[]
+}
+
+interface WorkspaceBlockMeta {
+  id: string
+  module_id: string
+  title: string
+  description?: string
+  default_span: number
+  default_side?: boolean
+}
+
+interface WorkspaceLayout {
+  order: string[]
+  hidden: string[]
+  spans?: Record<string, number>
+  side?: string[]
+}
+
+interface ModuleSummary {
+  module_id: string
+  title: string
+  kind: string
+  state: Tone
+  headline?: string
+  metrics: { key: string; label: string; value: string; unit?: string; tone?: Tone }[]
+  alerts: { id: string; severity: Tone; title: string; detail?: string; link?: RouteTarget }[]
+  error?: string
+}
+
+interface ActivityItem {
+  id: number
+  event_type: string
+  source: string
+  severity: string
+  summary: string
+  detail?: string
+  created_at: string
+  read_at?: string
+}
+
+function renderIcon(name?: string, size = 18) {
+  switch ((name || '').toLowerCase()) {
+    case 'bookmark':
+    case 'bookmarks':
+      return <Bookmark size={size} />
+    case 'timer':
+    case 'pomodoro':
+    case 'clock':
+      return <Timer size={size} />
+    case 'radio':
+      return <Radio size={size} />
+    case 'sparkles':
+      return <Sparkles size={size} />
+    case 'compass':
+      return <Compass size={size} />
+    case 'layers':
+      return <Layers size={size} />
+    default:
+      return <Boxes size={size} />
+  }
+}
+
+async function jsonFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers || {})
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const resp = await fetch(path, { ...init, headers })
+  const data = await resp.json().catch(() => ({}))
+  if (!resp.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`)
+  }
+  return data as T
+}
+
+function createCollectionClient<T = Record<string, any>>(moduleId: string, collection: string): CollectionClient<T> {
+  const base = `/api/collections/v1/${encodeURIComponent(moduleId)}/${encodeURIComponent(collection)}`
+  return {
+    async list(filter) {
+      const qs = new URLSearchParams()
+      if (filter?.idxStr1) qs.set('idx_str_1', filter.idxStr1)
+      if (filter?.idxStr2) qs.set('idx_str_2', filter.idxStr2)
+      const q = qs.toString()
+      const res = await jsonFetch<{ records: any[] }>(`${base}${q ? `?${q}` : ''}`)
+      return res.records || []
+    },
+    async get(recordId) {
+      try {
+        return await jsonFetch<any>(`${base}/${encodeURIComponent(recordId)}`)
+      } catch {
+        return null
+      }
+    },
+    async put(recordId, body, opts) {
+      await jsonFetch(`${base}/${encodeURIComponent(recordId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          body,
+          idx_str_1: opts?.idxStr1 || '',
+          idx_str_2: opts?.idxStr2 || '',
+          idx_num_1: opts?.idxNum1 || 0,
+          local_only: Boolean(opts?.localOnly),
+        }),
+      })
+    },
+    async remove(recordId) {
+      await jsonFetch(`${base}/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+    },
+  }
+}
+
+function ShellInner({
+  brand,
+  modules,
+  theme,
+  themeMode,
+  onChangeThemeMode,
+  hasPassword,
+  onLoggedOut,
+  route,
+  onNavigate,
+}: {
+  brand: BrandPayload
+  modules: WorkbenchModuleUI[]
+  theme: 'light' | 'dark'
+  themeMode: 'system' | 'light' | 'dark'
+  onChangeThemeMode: (mode: 'system' | 'light' | 'dark') => void
+  hasPassword: boolean
+  onLoggedOut: () => void
+  route: RouteTarget
+  onNavigate: (target: RouteTarget) => void
+}) {
+  const ui = useHostUI()
+  const media = useMedia()
+
+  const [manifests, setManifests] = useState<BackendManifest[]>([])
+  const [summaries, setSummaries] = useState<ModuleSummary[]>([])
+  const [blocks, setBlocks] = useState<WorkspaceBlockMeta[]>([])
+  const [layout, setLayout] = useState<WorkspaceLayout>({ order: [], hidden: [], spans: {} })
+  const [activities, setActivities] = useState<ActivityItem[]>([])
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [moduleSettings, setModuleSettings] = useState<Record<string, Record<string, any>>>({})
+  const [sseConnected, setSseConnected] = useState(false)
+
+  const [navCollapsed, setNavCollapsed] = useState(false)
+  const [editingHome, setEditingHome] = useState(false)
+  const [cmdOpen, setCmdOpen] = useState(false)
+  const [cmdQuery, setCmdQuery] = useState('')
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [newPassword, setNewPassword] = useState('')
+  const [, setBrokerTick] = useState(0)
+
+  const enabledMap = useMemo(() => {
+    const m = new Map<string, boolean>()
+    for (const item of manifests) {
+      m.set(item.id, item.enabled)
+    }
+    return m
+  }, [manifests])
+
+  const isModuleEnabled = useCallback(
+    (id: string) => {
+      if (!id || id === 'workspace' || id === 'shell') return true
+      if (!enabledMap.has(id)) return true
+      return Boolean(enabledMap.get(id))
+    },
+    [enabledMap],
+  )
+
+  const brokerRef = useRef<WorkbenchBrokerRuntime | null>(null)
+  if (!brokerRef.current) {
+    brokerRef.current = new WorkbenchBrokerRuntime(isModuleEnabled)
+  }
+  useEffect(() => {
+    brokerRef.current?.setEnabledCheck(isModuleEnabled)
+  }, [isModuleEnabled])
+
+  useEffect(() => {
+    return brokerRef.current?.subscribe(() => setBrokerTick((t) => t + 1))
+  }, [])
+
+  const makeContext = useCallback(
+    (moduleId: string): WorkbenchModuleContext => ({
+      moduleId,
+      brand,
+      theme,
+      ui,
+      media,
+      capabilities: brokerRef.current!.clientFor(moduleId),
+      slots: brokerRef.current!.slotsFor(moduleId),
+      navigate: onNavigate,
+      collection: <T = Record<string, any>,>(name: string) => createCollectionClient<T>(moduleId, name),
+      apiFetch: <T = any,>(path: string, init?: RequestInit) => jsonFetch<T>(path, init),
+    }),
+    [brand, media, onNavigate, theme, ui],
+  )
+
+  const refreshWorkspace = useCallback(async () => {
+    const [modRes, wsRes, actRes, capRes, setRes] = await Promise.all([
+      jsonFetch<{ manifests: BackendManifest[] }>('/api/modules'),
+      jsonFetch<{ summaries: ModuleSummary[]; blocks: WorkspaceBlockMeta[]; layout: WorkspaceLayout }>(
+        '/api/workspace/summary',
+      ),
+      jsonFetch<{ items: ActivityItem[]; unread: number }>('/api/activity'),
+      jsonFetch<{ capabilities: RemoteCapabilityInfo[] }>('/api/broker/v1/capabilities'),
+      jsonFetch<{ module_settings: Record<string, Record<string, any>> }>('/api/settings'),
+    ])
+    setManifests(modRes.manifests || [])
+    setSummaries(wsRes.summaries || [])
+    setBlocks(wsRes.blocks || [])
+    setLayout(wsRes.layout || { order: [], hidden: [], spans: {} })
+    setActivities(actRes.items || [])
+    setUnreadCount(actRes.unread || 0)
+    setModuleSettings(setRes.module_settings || {})
+    brokerRef.current?.syncRemoteCapabilities(capRes.capabilities || [])
+  }, [])
+
+  useEffect(() => {
+    void refreshWorkspace()
+  }, [refreshWorkspace])
+
+  // Connect live SSE bus
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return
+    const es = new EventSource('/api/events/stream')
+    es.onopen = () => setSseConnected(true)
+    es.onerror = () => setSseConnected(false)
+    const onReload = () => {
+      void refreshWorkspace()
+    }
+    es.addEventListener('hello', () => setSseConnected(true))
+    es.addEventListener('features.changed', onReload)
+    es.addEventListener('module_data.changed', onReload)
+    es.addEventListener('bookmarks.changed', onReload)
+    return () => {
+      es.close()
+      setSseConnected(false)
+    }
+  }, [refreshWorkspace])
+
+  // Lazy activation lifecycle for registered frontend modules
+  const cleanupsRef = useRef<Map<string, CleanupFn>>(new Map())
+  useEffect(() => {
+    for (const mod of modules) {
+      const enabled = isModuleEnabled(mod.id)
+      const alreadyActive = cleanupsRef.current.has(mod.id)
+      if (!enabled && alreadyActive) {
+        cleanupsRef.current.get(mod.id)?.()
+        cleanupsRef.current.delete(mod.id)
+        continue
+      }
+      if (enabled && !alreadyActive && mod.setup) {
+        const events = mod.activationEvents || ['onStartup']
+        const shouldActivate =
+          events.includes('onStartup') ||
+          events.includes(`onPage:${route.module}`) ||
+          route.module === 'workspace'
+        if (shouldActivate) {
+          const cleanup = mod.setup(makeContext(mod.id))
+          cleanupsRef.current.set(mod.id, typeof cleanup === 'function' ? cleanup : () => {})
+        }
+      }
+    }
+  }, [isModuleEnabled, makeContext, modules, route.module])
+
+  useEffect(() => {
+    return () => {
+      cleanupsRef.current.forEach((fn) => fn())
+      cleanupsRef.current.clear()
+    }
+  }, [])
+
+  // Keyboard shortcut Cmd/Ctrl + K for Command Palette
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault()
+        setCmdOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const uiModuleMap = useMemo(() => {
+    const m = new Map<string, WorkbenchModuleUI>()
+    for (const mod of modules) m.set(mod.id, mod)
+    return m
+  }, [modules])
+
+  const visibleRailModules = useMemo(() => {
+    const out: { id: string; title: string; icon?: string; ui?: WorkbenchModuleUI }[] = []
+    const seen = new Set<string>()
+    for (const man of manifests) {
+      if (!man.enabled) continue
+      seen.add(man.id)
+      const uiMod = uiModuleMap.get(man.id)
+      out.push({
+        id: man.id,
+        title: uiMod?.title || man.title,
+        icon: uiMod?.icon || man.icon,
+        ui: uiMod,
+      })
+    }
+    for (const uiMod of modules) {
+      if (!seen.has(uiMod.id) && isModuleEnabled(uiMod.id)) {
+        out.push({ id: uiMod.id, title: uiMod.title, icon: uiMod.icon, ui: uiMod })
+      }
+    }
+    return out
+  }, [isModuleEnabled, manifests, modules, uiModuleMap])
+
+  const activeModuleUI = route.module !== 'workspace' ? uiModuleMap.get(route.module) : undefined
+  const activeTab = route.tab || activeModuleUI?.navItems?.[0]?.id || 'overview'
+
+  const saveLayout = async (next: WorkspaceLayout) => {
+    setLayout(next)
+    try {
+      const saved = await jsonFetch<WorkspaceLayout>('/api/workspace/layout', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      })
+      setLayout(saved)
+    } catch (err: any) {
+      ui.toast({ tone: 'error', message: err.message || '保存布局失败' })
+    }
+  }
+
+  const moveBlock = (blockId: string, dir: -1 | 1) => {
+    const order = [...layout.order]
+    const idx = order.indexOf(blockId)
+    if (idx < 0) return
+    const target = idx + dir
+    if (target < 0 || target >= order.length) return
+    ;[order[idx], order[target]] = [order[target], order[idx]]
+    void saveLayout({ ...layout, order })
+  }
+
+  const toggleBlockSpan = (blockId: string) => {
+    const current = layout.spans?.[blockId] || 6
+    const nextSpan = current >= 12 ? 6 : 12
+    void saveLayout({ ...layout, spans: { ...(layout.spans || {}), [blockId]: nextSpan } })
+  }
+
+  const toggleBlockHidden = (blockId: string) => {
+    const set = new Set(layout.hidden || [])
+    if (set.has(blockId)) set.delete(blockId)
+    else set.add(blockId)
+    void saveLayout({ ...layout, hidden: Array.from(set) })
+  }
+
+  const toggleModuleEnabled = async (id: string, enabled: boolean) => {
+    try {
+      await jsonFetch(`/api/modules/${encodeURIComponent(id)}/toggle`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      })
+      ui.toast({ tone: 'ok', message: `${enabled ? '已启用' : '已停用'}模块 ${id}` })
+      await refreshWorkspace()
+      if (!enabled && route.module === id) {
+        onNavigate({ module: 'workspace' })
+      }
+    } catch (err: any) {
+      ui.toast({ tone: 'error', message: err.message })
+    }
+  }
+
+  const allAlerts = useMemo(() => summaries.flatMap((s) => s.alerts || []), [summaries])
+  const summaryByModule = useMemo(() => {
+    const m = new Map<string, ModuleSummary>()
+    for (const s of summaries) m.set(s.module_id, s)
+    return m
+  }, [summaries])
+  const blockMetaMap = useMemo(() => {
+    const m = new Map<string, WorkspaceBlockMeta>()
+    for (const b of blocks) m.set(b.id, b)
+    return m
+  }, [blocks])
+
+  const allCommands = useMemo(() => {
+    const cmds: { id: string; title: string; sub?: string; run: () => void }[] = [
+      { id: 'go:home', title: '前往：工作台首页', sub: '导航', run: () => onNavigate({ module: 'workspace' }) },
+      { id: 'open:settings', title: '打开：统一设置与模块开关', sub: '宿主设置', run: () => setSettingsOpen(true) },
+      {
+        id: 'theme:toggle',
+        title: `切换外观主题（当前：${theme === 'dark' ? '深色' : '浅色'}）`,
+        sub: '视觉令牌',
+        run: () => onChangeThemeMode(theme === 'dark' ? 'light' : 'dark'),
+      },
+    ]
+    for (const m of visibleRailModules) {
+      cmds.push({
+        id: `go:${m.id}`,
+        title: `前往模块：${m.title}`,
+        sub: m.id,
+        run: () => onNavigate({ module: m.id }),
+      })
+      if (m.ui?.commands) {
+        for (const c of m.ui.commands) {
+          cmds.push({
+            id: `${m.id}:${c.id}`,
+            title: c.title,
+            sub: c.sub || m.title,
+            run: () => c.run(makeContext(m.id)),
+          })
+        }
+      }
+    }
+    const q = cmdQuery.trim().toLowerCase()
+    if (!q) return cmds
+    return cmds.filter((c) => c.title.toLowerCase().includes(q) || (c.sub || '').toLowerCase().includes(q))
+  }, [cmdQuery, makeContext, onChangeThemeMode, onNavigate, theme, visibleRailModules])
+
+  const showSecondaryNav =
+    !navCollapsed && Boolean(activeModuleUI?.navItems && activeModuleUI.navItems.length > 0)
+
+  return (
+    <div style={{ display: 'flex', minHeight: '100vh', background: 'var(--color-canvas)' }}>
+      {/* 56px Primary Navigation Rail */}
+      <aside
+        aria-label="主导航栏"
+        style={{
+          width: 'var(--rail-w)',
+          flexShrink: 0,
+          background: 'var(--color-surface)',
+          borderRight: '1px solid var(--color-hairline)',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          padding: '12px 0',
+          gap: 8,
+          zIndex: 20,
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => onNavigate({ module: 'workspace' })}
+          title={`${brand.app_name} (${brand.version})`}
+          style={{
+            width: 36,
+            height: 36,
+            borderRadius: 10,
+            border: 'none',
+            background: 'var(--color-primary)',
+            color: '#fff',
+            fontWeight: 700,
+            fontSize: 15,
+            cursor: 'pointer',
+            marginBottom: 6,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {brand.app_name.slice(0, 1).toUpperCase()}
+        </button>
+
+        <RailIconButton
+          active={route.module === 'workspace'}
+          label="工作台"
+          onClick={() => onNavigate({ module: 'workspace' })}
+        >
+          <Home size={18} />
+        </RailIconButton>
+
+        <div style={{ width: 24, height: 1, background: 'var(--color-hairline)', margin: '2px 0' }} />
+
+        {visibleRailModules.map((m) => (
+          <RailIconButton
+            key={m.id}
+            active={route.module === m.id}
+            label={m.title}
+            onClick={() => onNavigate({ module: m.id })}
+          >
+            {renderIcon(m.icon || m.id, 18)}
+          </RailIconButton>
+        ))}
+
+        <div style={{ flex: 1 }} />
+
+        <RailIconButton
+          active={false}
+          label={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
+          onClick={() => onChangeThemeMode(theme === 'dark' ? 'light' : 'dark')}
+        >
+          {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
+        </RailIconButton>
+
+        <RailIconButton active={settingsOpen} label="统一设置" onClick={() => setSettingsOpen(true)}>
+          <Settings size={18} />
+        </RailIconButton>
+
+        {(hasPassword || brand.require_auth) && (
+          <RailIconButton
+            active={false}
+            label="退出登录"
+            onClick={async () => {
+              await fetch('/api/auth/logout', { method: 'POST' })
+              onLoggedOut()
+            }}
+          >
+            <LogOut size={17} />
+          </RailIconButton>
+        )}
+      </aside>
+
+      {/* Optional 232px Collapsible Secondary Nav Panel */}
+      {showSecondaryNav && activeModuleUI && (
+        <aside
+          aria-label="模块二级导航"
+          style={{
+            width: 'var(--nav-panel-w)',
+            flexShrink: 0,
+            background: 'var(--color-surface)',
+            borderRight: '1px solid var(--color-hairline)',
+            padding: '16px 12px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+          }}
+        >
+          <div style={{ padding: '0 8px 10px', borderBottom: '1px solid var(--color-hairline-soft)', marginBottom: 6 }}>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>{activeModuleUI.title}</div>
+            {activeModuleUI.subtitle && (
+              <div style={{ fontSize: 12, color: 'var(--color-muted)', marginTop: 2 }}>{activeModuleUI.subtitle}</div>
+            )}
+          </div>
+          {activeModuleUI.navItems?.map((item) => {
+            const active = activeTab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onNavigate({ module: activeModuleUI.id, tab: item.id })}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  height: 34,
+                  padding: '0 10px',
+                  borderRadius: 'var(--radius-md)',
+                  border: 'none',
+                  background: active ? 'var(--color-primary-soft)' : 'transparent',
+                  color: active ? 'var(--color-primary)' : 'var(--color-ink)',
+                  fontWeight: active ? 600 : 500,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <span>{item.label}</span>
+                {item.badge !== undefined && (
+                  <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </aside>
+      )}
+
+      {/* Main Content Shell */}
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+        {/* 56px Topbar */}
+        <header
+          style={{
+            height: 'var(--topbar-h)',
+            borderBottom: '1px solid var(--color-hairline)',
+            background: 'var(--color-elevated)',
+            padding: '0 20px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            position: 'sticky',
+            top: 0,
+            zIndex: 15,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            {activeModuleUI?.navItems && activeModuleUI.navItems.length > 0 && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost"
+                onClick={() => setNavCollapsed((v) => !v)}
+                aria-label="折叠二级导航"
+                style={{ width: 30, padding: 0 }}
+              >
+                {navCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              </button>
+            )}
+            <span style={{ fontWeight: 600, fontSize: 14.5 }}>{brand.app_name}</span>
+            <span style={{ color: 'var(--color-subtle)' }}>/</span>
+            <span style={{ fontSize: 14, color: 'var(--color-muted)' }}>
+              {route.module === 'workspace'
+                ? '工作台总览'
+                : activeModuleUI?.title || manifests.find((m) => m.id === route.module)?.title || route.module}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Pill tone={sseConnected ? 'ok' : 'muted'} label={sseConnected ? '实时总线在线' : '离线快照'} />
+
+            {route.module === 'workspace' && (
+              <button
+                type="button"
+                className={`ui-btn ${editingHome ? 'ui-btn-primary' : ''}`}
+                onClick={() => setEditingHome((v) => !v)}
+              >
+                <Sliders size={14} />
+                <span>{editingHome ? '完成编排' : '编排工作台'}</span>
+              </button>
+            )}
+
+            <button type="button" className="ui-btn" onClick={() => setCmdOpen(true)} title="命令面板 (⌘K)">
+              <Search size={14} />
+              <span style={{ color: 'var(--color-muted)' }}>搜索命令…</span>
+              <kbd
+                className="font-mono"
+                style={{
+                  fontSize: 11,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: 'var(--color-surface)',
+                  border: '1px solid var(--color-hairline)',
+                }}
+              >
+                ⌘K
+              </kbd>
+            </button>
+
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={async () => {
+                setActivityOpen(true)
+                if (unreadCount > 0) {
+                  await fetch('/api/activity/read-all', { method: 'POST' })
+                  setUnreadCount(0)
+                }
+              }}
+              aria-label="活动与通知中心"
+            >
+              <Bell size={15} />
+              {unreadCount > 0 && (
+                <span
+                  className="font-mono"
+                  style={{
+                    fontSize: 11,
+                    padding: '0 6px',
+                    borderRadius: 999,
+                    background: 'var(--color-tone-error)',
+                    color: '#fff',
+                  }}
+                >
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Page Body */}
+        <main style={{ padding: '24px', maxWidth: 1360, width: '100%', margin: '0 auto', flex: 1 }}>
+          {route.module === 'workspace' ? (
+            <div>
+              <div style={{ marginBottom: 20, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
+                <div>
+                  <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, letterSpacing: '-0.01em' }}>
+                    {brand.app_name}
+                  </h1>
+                  {brand.tagline && (
+                    <div style={{ fontSize: 13.5, color: 'var(--color-muted)', marginTop: 4 }}>{brand.tagline}</div>
+                  )}
+                </div>
+                <div className="font-mono" style={{ fontSize: 12, color: 'var(--color-muted)' }}>
+                  app_id: {brand.app_id} · modules: {visibleRailModules.length}
+                </div>
+              </div>
+
+              {editingHome && (
+                <div
+                  style={{
+                    marginBottom: 16,
+                    padding: '12px 16px',
+                    borderRadius: 'var(--radius-lg)',
+                    background: 'var(--color-primary-soft)',
+                    border: '1px solid var(--color-primary)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 13 }}>
+                    <strong>声明式首页编排模式：</strong>可调整任意模块卡片的顺序、宽度（6列/12列）或显隐状态，停用模块重新开启后会自动恢复原位。
+                  </div>
+                  {(layout.hidden || []).length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {layout.hidden.map((hid) => (
+                        <button
+                          key={hid}
+                          type="button"
+                          className="ui-btn"
+                          onClick={() => toggleBlockHidden(hid)}
+                          style={{ height: 28, fontSize: 12 }}
+                        >
+                          <Eye size={13} />
+                          <span>恢复：{blockMetaMap.get(hid)?.title || hid}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 12-Column Declarative Workbench Grid */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(12, minmax(0, 1fr))',
+                  gap: 16,
+                }}
+              >
+                {layout.order
+                  .filter((id) => !(layout.hidden || []).includes(id))
+                  .map((blockId) => {
+                    const meta = blockMetaMap.get(blockId)
+                    const span = layout.spans?.[blockId] || meta?.default_span || 6
+                    const ownerMod = meta ? uiModuleMap.get(meta.module_id) : undefined
+                    const CustomWidget = ownerMod?.HomeWidgets?.[blockId]
+
+                    return (
+                      <div key={blockId} style={{ gridColumn: `span ${Math.min(12, Math.max(4, span))}` }}>
+                        {editingHome && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '6px 10px',
+                              marginBottom: 6,
+                              borderRadius: 'var(--radius-md)',
+                              background: 'var(--color-surface)',
+                              border: '1px dashed var(--color-hairline-strong)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <span style={{ fontWeight: 600 }}>{meta?.title || blockId}</span>
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost"
+                                style={{ height: 26, padding: '0 6px' }}
+                                onClick={() => moveBlock(blockId, -1)}
+                                title="上移"
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost"
+                                style={{ height: 26, padding: '0 6px' }}
+                                onClick={() => moveBlock(blockId, 1)}
+                                title="下移"
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost"
+                                style={{ height: 26, padding: '0 6px' }}
+                                onClick={() => toggleBlockSpan(blockId)}
+                                title="切换半宽/全宽"
+                              >
+                                {span >= 12 ? <Columns2 size={13} /> : <Maximize2 size={13} />}
+                                <span className="font-mono">{span}列</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost"
+                                style={{ height: 26, padding: '0 6px' }}
+                                onClick={() => toggleBlockHidden(blockId)}
+                                title="隐藏区块"
+                              >
+                                <EyeOff size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {blockId === 'alerts' ? (
+                          <Card
+                            title="系统状态与统一健康度"
+                            subtitle={
+                              allAlerts.length === 0
+                                ? '所有已激活模块运行正常，能力总线与本地加密存储就绪'
+                                : `发现 ${allAlerts.length} 项待关注提醒`
+                            }
+                            action={
+                              <Pill
+                                tone={allAlerts.length === 0 ? 'ok' : 'warn'}
+                                label={allAlerts.length === 0 ? '全部正常' : `${allAlerts.length} 项提醒`}
+                              />
+                            }
+                          >
+                            {allAlerts.length === 0 ? (
+                              <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
+                                当前宿主运行于 <span className="font-mono">{brand.profile}</span> 模式，已挂载{' '}
+                                <strong>{visibleRailModules.length}</strong> 个功能模块。点击右上角「编排工作台」或左下角「统一设置」可随时定制你的专属面板。
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                {allAlerts.map((a) => (
+                                  <div
+                                    key={a.id}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      padding: '8px 12px',
+                                      borderRadius: 'var(--radius-md)',
+                                      background: 'var(--color-surface)',
+                                    }}
+                                  >
+                                    <div>
+                                      <Pill tone={a.severity} label={a.title} />
+                                      {a.detail && (
+                                        <span style={{ marginLeft: 8, fontSize: 12.5, color: 'var(--color-muted)' }}>
+                                          {a.detail}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {a.link && (
+                                      <button
+                                        type="button"
+                                        className="ui-btn"
+                                        style={{ height: 28, fontSize: 12 }}
+                                        onClick={() => onNavigate(a.link!)}
+                                      >
+                                        查看
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </Card>
+                        ) : blockId === 'activity' ? (
+                          <Card
+                            title="最近系统与模块动态"
+                            subtitle="来自宿主事件总线（SSE）的持久化活动流"
+                            action={<Activity size={16} style={{ color: 'var(--color-muted)' }} />}
+                          >
+                            {activities.length === 0 ? (
+                              <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
+                                暂无近期活动事件。当模块保存记录、触发能力或变更开关时会自动记录在此。
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                {activities.slice(0, 5).map((act) => (
+                                  <div
+                                    key={act.id}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      fontSize: 13,
+                                      padding: '6px 0',
+                                      borderBottom: '1px solid var(--color-hairline-soft)',
+                                    }}
+                                  >
+                                    <div>
+                                      <span style={{ fontWeight: 500 }}>{act.summary}</span>
+                                      <span style={{ color: 'var(--color-muted)', marginLeft: 8, fontSize: 12 }}>
+                                        [{act.source}]
+                                      </span>
+                                    </div>
+                                    <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-subtle)' }}>
+                                      {new Date(act.created_at).toLocaleTimeString()}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </Card>
+                        ) : CustomWidget && meta ? (
+                          <CustomWidget ctx={makeContext(meta.module_id)} span={span} />
+                        ) : (
+                          <SummaryBlockCard
+                            meta={meta || { id: blockId, module_id: blockId, title: blockId, default_span: span }}
+                            summary={summaryByModule.get(meta?.module_id || blockId)}
+                            onOpen={() => onNavigate({ module: meta?.module_id || blockId })}
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+              </div>
+            </div>
+          ) : activeModuleUI?.Page ? (
+            <activeModuleUI.Page
+              ctx={makeContext(activeModuleUI.id)}
+              activeTab={activeTab}
+              onSelectTab={(tab) => onNavigate({ module: activeModuleUI.id, tab })}
+            />
+          ) : (
+            <EmptyState
+              title={`模块「${route.module}」尚未注册前端视图或已被停用`}
+              hint="该模块可能仅提供后端 API / Broker 能力，或者尚未在前端入口传入 modules 列表。"
+              action={
+                <button type="button" className="ui-btn ui-btn-primary" onClick={() => onNavigate({ module: 'workspace' })}>
+                  返回工作台首页
+                </button>
+              }
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Command Palette (Cmd+K) */}
+      <Dialog
+        open={cmdOpen}
+        title="全局命令与跳转面板"
+        subtitle="汇总宿主与所有已激活模块注册的快捷指令"
+        onClose={() => setCmdOpen(false)}
+        maxWidth={540}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+          <Command size={16} style={{ color: 'var(--color-muted)' }} />
+          <input
+            className="ui-input"
+            autoFocus
+            placeholder="输入模块名称或动作关键字…"
+            value={cmdQuery}
+            onChange={(e) => setCmdQuery(e.target.value)}
+          />
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 320, overflowY: 'auto' }}>
+          {allCommands.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => {
+                setCmdOpen(false)
+                setCmdQuery('')
+                c.run()
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-md)',
+                border: '1px solid transparent',
+                background: 'var(--color-surface)',
+                color: 'var(--color-ink)',
+                cursor: 'pointer',
+                textAlign: 'left',
+              }}
+            >
+              <span style={{ fontSize: 13.5, fontWeight: 500 }}>{c.title}</span>
+              {c.sub && <span style={{ fontSize: 12, color: 'var(--color-muted)' }}>{c.sub}</span>}
+            </button>
+          ))}
+        </div>
+      </Dialog>
+
+      {/* Activity Drawer */}
+      <Drawer
+        open={activityOpen}
+        title="系统活动与事件中心"
+        subtitle="所有模块通过 Events.Publish 投递的实时通知"
+        onClose={() => setActivityOpen(false)}
+      >
+        {activities.length === 0 ? (
+          <EmptyState title="暂无活动记录" hint="模块操作与跨模块能力调用动态将实时汇聚在此。" />
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {activities.map((a) => (
+              <div
+                key={a.id}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--color-surface)',
+                  border: '1px solid var(--color-hairline)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Pill tone={(a.severity as Tone) || 'info'} label={a.source} />
+                  <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>
+                    {new Date(a.created_at).toLocaleString()}
+                  </span>
+                </div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.summary}</div>
+                {a.detail && <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 3 }}>{a.detail}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </Drawer>
+
+      {/* Unified White-Label Settings Modal */}
+      <Dialog
+        open={settingsOpen}
+        title={`${brand.app_name} · 统一设置中心`}
+        subtitle="宿主外观、安全访问口令、模块热插拔开关与声明式模块配置"
+        onClose={() => setSettingsOpen(false)}
+        maxWidth={640}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+          {/* Section 1: Theme */}
+          <section>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>1. 视觉外观与主题令牌</div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {(['system', 'light', 'dark'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`ui-btn ${themeMode === m ? 'ui-btn-primary' : ''}`}
+                  onClick={() => onChangeThemeMode(m)}
+                >
+                  {m === 'system' ? '跟随系统' : m === 'light' ? '浅色模式' : '深色模式'}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Section 2: Security Password */}
+          <section style={{ borderTop: '1px solid var(--color-hairline)', paddingTop: 16 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 6 }}>2. 面板访问口令</div>
+            <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginBottom: 10 }}>
+              会话 Cookie 独立隔离为 <code className="font-mono">{brand.session_cookie}</code>，不会与同机其他基于 Workbench 构建的应用串号。
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                type="password"
+                className="ui-input"
+                placeholder="输入新访问口令（留空不修改）"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary"
+                disabled={!newPassword.trim()}
+                onClick={async () => {
+                  try {
+                    await jsonFetch('/api/settings', {
+                      method: 'PUT',
+                      body: JSON.stringify({ new_password: newPassword.trim() }),
+                    })
+                    setNewPassword('')
+                    ui.toast({ tone: 'ok', message: '访问口令已更新' })
+                  } catch (err: any) {
+                    ui.toast({ tone: 'error', message: err.message })
+                  }
+                }}
+              >
+                更新口令
+              </button>
+            </div>
+          </section>
+
+          {/* Section 3: Module Toggles & Schema-Driven Module Settings */}
+          <section style={{ borderTop: '1px solid var(--color-hairline)', paddingTop: 16 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>3. 已接入功能模块与能力管理</div>
+            {manifests.length === 0 ? (
+              <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>当前为空壳宿主（未挂载外部业务模块）。</div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {manifests.map((man) => {
+                  const vals = moduleSettings[man.id] || {}
+                  return (
+                    <div
+                      key={man.id}
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: 'var(--radius-lg)',
+                        background: 'var(--color-surface)',
+                        border: '1px solid var(--color-hairline)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <div>
+                          <div style={{ fontSize: 14, fontWeight: 600 }}>
+                            {man.title}{' '}
+                            <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>
+                              ({man.id})
+                            </span>
+                          </div>
+                          {man.description && (
+                            <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 2 }}>
+                              {man.description}
+                            </div>
+                          )}
+                          {man.capabilities && man.capabilities.length > 0 && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                              {man.capabilities.map((cap) => (
+                                <Pill key={cap.id} tone="info" label={`开放能力: ${cap.id}`} />
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <Switch
+                          checked={man.enabled}
+                          label={`启用模块 ${man.title}`}
+                          onChange={(next) => void toggleModuleEnabled(man.id, next)}
+                        />
+                      </div>
+
+                      {man.enabled && man.settings_schema && man.settings_schema.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            paddingTop: 12,
+                            borderTop: '1px dashed var(--color-hairline)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 10,
+                          }}
+                        >
+                          {man.settings_schema.map((field) => {
+                            const curVal = vals[field.key] ?? field.default ?? ''
+                            return (
+                              <div
+                                key={field.key}
+                                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+                              >
+                                <div>
+                                  <div style={{ fontSize: 13, fontWeight: 500 }}>{field.label}</div>
+                                  {field.description && (
+                                    <div style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>{field.description}</div>
+                                  )}
+                                </div>
+                                {field.type === 'boolean' ? (
+                                  <Switch
+                                    checked={Boolean(curVal)}
+                                    label={field.label}
+                                    onChange={async (next) => {
+                                      const nextVals = { ...vals, [field.key]: next }
+                                      setModuleSettings((p) => ({ ...p, [man.id]: nextVals }))
+                                      await jsonFetch('/api/settings', {
+                                        method: 'PUT',
+                                        body: JSON.stringify({ module_id: man.id, values: nextVals }),
+                                      })
+                                      ui.toast({ tone: 'ok', message: `已保存 ${man.title} 配置` })
+                                    }}
+                                  />
+                                ) : (
+                                  <input
+                                    className="ui-input"
+                                    style={{ width: 140 }}
+                                    type={field.type === 'number' ? 'number' : field.type === 'secret' ? 'password' : 'text'}
+                                    value={String(curVal)}
+                                    onChange={(e) => {
+                                      const v = field.type === 'number' ? Number(e.target.value) : e.target.value
+                                      setModuleSettings((p) => ({ ...p, [man.id]: { ...vals, [field.key]: v } }))
+                                    }}
+                                    onBlur={async () => {
+                                      await jsonFetch('/api/settings', {
+                                        method: 'PUT',
+                                        body: JSON.stringify({ module_id: man.id, values: moduleSettings[man.id] || vals }),
+                                      })
+                                      ui.toast({ tone: 'ok', message: `已保存 ${man.title} 配置` })
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      </Dialog>
+    </div>
+  )
+}
+
+function RailIconButton({
+  active,
+  label,
+  onClick,
+  children,
+}: {
+  active: boolean
+  label: string
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={onClick}
+      style={{
+        width: 38,
+        height: 38,
+        borderRadius: 10,
+        border: 'none',
+        background: active ? 'var(--color-primary-soft)' : 'transparent',
+        color: active ? 'var(--color-primary)' : 'var(--color-muted)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        cursor: 'pointer',
+        position: 'relative',
+      }}
+    >
+      {active && (
+        <span
+          style={{
+            position: 'absolute',
+            left: -9,
+            width: 3,
+            height: 18,
+            borderRadius: 3,
+            background: 'var(--color-primary)',
+          }}
+        />
+      )}
+      {children}
+    </button>
+  )
+}
+
+function SummaryBlockCard({
+  meta,
+  summary,
+  onOpen,
+}: {
+  meta: WorkspaceBlockMeta
+  summary?: ModuleSummary
+  onOpen: () => void
+}) {
+  return (
+    <Card
+      title={summary?.title || meta.title}
+      subtitle={summary?.headline || meta.description || '点击进入模块详情'}
+      onClick={onOpen}
+      action={<Pill tone={summary?.state || 'ok'} label={summary?.state === 'warn' ? '需关注' : '运行中'} />}
+    >
+      {summary?.error ? (
+        <div style={{ fontSize: 12.5, color: 'var(--color-tone-error)' }}>{summary.error}</div>
+      ) : (
+        <StatGrid metrics={summary?.metrics || []} />
+      )}
+    </Card>
+  )
+}
+
+export function WorkbenchRoot({
+  modules,
+  brandOverride,
+}: {
+  modules: WorkbenchModuleUI[]
+  brandOverride?: Partial<BrandPayload>
+}) {
+  const [brand, setBrand] = useState<BrandPayload | null>(null)
+  const [authState, setAuthState] = useState<{
+    loaded: boolean
+    authenticated: boolean
+    hasPassword: boolean
+    setupNeeded: boolean
+  }>({ loaded: false, authenticated: false, hasPassword: false, setupNeeded: false })
+  const [loginInput, setLoginInput] = useState('')
+  const [loginError, setLoginError] = useState('')
+  const [route, setRoute] = useState<RouteTarget>({ module: 'workspace' })
+  const [themeMode, setThemeMode] = useState<'system' | 'light' | 'dark'>('system')
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light')
+
+  // Bootstrap BrandConfig + Auth status
+  useEffect(() => {
+    Promise.all([
+      jsonFetch<BrandPayload>('/api/brand'),
+      jsonFetch<{ authenticated: boolean; has_password: boolean; setup_needed: boolean }>('/api/auth/status'),
+    ])
+      .then(([b, auth]) => {
+        const merged = { ...b, ...brandOverride }
+        setBrand(merged)
+        document.title = merged.tagline ? `${merged.app_name} — ${merged.tagline}` : merged.app_name
+        if (merged.primary_color) {
+          document.documentElement.style.setProperty('--color-primary', merged.primary_color)
+          document.documentElement.style.setProperty(
+            '--color-primary-soft',
+            `color-mix(in srgb, ${merged.primary_color} 14%, transparent)`,
+          )
+        }
+        const savedTheme = localStorage.getItem(`${merged.storage_prefix}theme`) as
+          | 'system'
+          | 'light'
+          | 'dark'
+          | null
+        setThemeMode(savedTheme || merged.default_theme || 'system')
+        setAuthState({
+          loaded: true,
+          authenticated: auth.authenticated,
+          hasPassword: auth.has_password,
+          setupNeeded: auth.setup_needed,
+        })
+      })
+      .catch(() => {
+        setAuthState((s) => ({ ...s, loaded: true }))
+      })
+  }, [brandOverride])
+
+  // Apply light/dark theme token switcher
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
+    const apply = () => {
+      const next = themeMode === 'system' ? (mq?.matches ? 'dark' : 'light') : themeMode
+      setResolvedTheme(next)
+      document.documentElement.dataset.theme = next
+    }
+    apply()
+    mq?.addEventListener?.('change', apply)
+    return () => mq?.removeEventListener?.('change', apply)
+  }, [themeMode])
+
+  const handleChangeThemeMode = useCallback(
+    (mode: 'system' | 'light' | 'dark') => {
+      setThemeMode(mode)
+      if (brand) {
+        localStorage.setItem(`${brand.storage_prefix}theme`, mode)
+      }
+    },
+    [brand],
+  )
+
+  if (!authState.loaded || !brand) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: 'var(--color-muted)' }}>
+        正在加载工作台内核…
+      </div>
+    )
+  }
+
+  if (!authState.authenticated) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 20 }}>
+        <div className="ui-card" style={{ width: '100%', maxWidth: 400, padding: 28 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
+            <div
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 10,
+                background: 'var(--color-primary)',
+                color: '#fff',
+                display: 'grid',
+                placeItems: 'center',
+              }}
+            >
+              <Lock size={18} />
+            </div>
+            <div>
+              <div style={{ fontSize: 17, fontWeight: 700 }}>{brand.app_name}</div>
+              <div style={{ fontSize: 12.5, color: 'var(--color-muted)' }}>
+                {authState.setupNeeded ? '首次启动：请输入终端日志输出的一次性初始化令牌' : '请输入访问口令解锁工作台'}
+              </div>
+            </div>
+          </div>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault()
+              setLoginError('')
+              try {
+                await jsonFetch('/api/auth/login', {
+                  method: 'POST',
+                  body: JSON.stringify({ password: loginInput }),
+                })
+                setLoginInput('')
+                setAuthState((s) => ({ ...s, authenticated: true }))
+              } catch (err: any) {
+                setLoginError(err.message || '登录失败')
+              }
+            }}
+          >
+            <input
+              type="password"
+              className="ui-input"
+              autoFocus
+              placeholder={authState.setupNeeded ? '一次性初始化令牌' : '访问口令'}
+              value={loginInput}
+              onChange={(e) => setLoginInput(e.target.value)}
+            />
+            {loginError && (
+              <div style={{ color: 'var(--color-tone-error)', fontSize: 12.5, marginTop: 8 }}>{loginError}</div>
+            )}
+            <button type="submit" className="ui-btn ui-btn-primary" style={{ width: '100%', marginTop: 14 }}>
+              进入 {brand.app_name}
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <HostUIProvider>
+      <MediaProvider storagePrefix={brand.storage_prefix} onNavigate={setRoute}>
+        <ShellInner
+          brand={brand}
+          modules={modules}
+          theme={resolvedTheme}
+          themeMode={themeMode}
+          onChangeThemeMode={handleChangeThemeMode}
+          hasPassword={authState.hasPassword}
+          onLoggedOut={() => setAuthState((s) => ({ ...s, authenticated: false }))}
+          route={route}
+          onNavigate={setRoute}
+        />
+      </MediaProvider>
+    </HostUIProvider>
+  )
+}

@@ -1,0 +1,251 @@
+/**
+ * @workbench/sdk — Unified TypeScript contracts for the Workbench Host Kernel:
+ * - Manifest v2 (Capabilities, Typed Slots, Activation Events)
+ * - Module Registration & Host Context (ctx.ui, ctx.media, ctx.capabilities, ctx.slots, ctx.db)
+ * - Sandbox Iframe postMessage Bridge SDK (DashbordEmbed)
+ */
+
+import type { ComponentType, ReactNode } from 'react'
+
+export type CleanupFn = () => void
+export type Tone = 'ok' | 'warn' | 'error' | 'info' | 'muted' | 'unknown'
+
+export interface BrandPayload {
+  app_id: string
+  app_name: string
+  tagline?: string
+  version: string
+  session_cookie: string
+  storage_prefix: string
+  sync_prefix: string
+  primary_color?: string
+  default_theme: 'system' | 'light' | 'dark'
+  logo_svg?: string
+  profile: 'desktop' | 'server'
+  allow_exec: boolean
+  require_auth: boolean
+}
+
+export interface RouteTarget {
+  module: string
+  tab?: string
+  ref?: string
+}
+
+// ---------------- Global 3-Track Media Service ----------------
+
+export type MediaChannel = 'main' | 'ambient' | 'sfx'
+
+export interface MediaTrack {
+  id: string
+  src?: string
+  /** Optional built-in WebAudio procedural generator ("rain" | "forest" | "waves" | "chime") so demos & timers work offline. */
+  synthPreset?: 'rain' | 'waves' | 'chime' | 'focus-tone'
+  title: string
+  subtitle?: string
+  artist?: string
+  artwork?: string
+  sourceRoute?: RouteTarget
+  rememberPosition?: boolean
+}
+
+export interface MediaServiceApi {
+  mainTrack: MediaTrack | null
+  mainStatus: 'idle' | 'loading' | 'playing' | 'paused' | 'error'
+  ambientTrack: MediaTrack | null
+  ambientPlaying: boolean
+  autoDuck: boolean
+  volume: number
+  playMain(track: MediaTrack, opts?: { startAt?: number }): void
+  toggleMain(): void
+  pauseMain(): void
+  closeMain(): void
+  playAmbient(track: MediaTrack): void
+  stopAmbient(): void
+  setAutoDuck(enabled: boolean): void
+  playSfx(preset?: 'chime' | 'done'): void
+  setVolume(v: number): void
+}
+
+// ---------------- Host Top-Level UI Delegation (ctx.ui) ----------------
+
+export interface ConfirmOptions {
+  title: string
+  description: string
+  impacts?: string[]
+  extraCheck?: { label: string; riskHint?: string; defaultChecked?: boolean }
+  confirmLabel?: string
+  tone?: 'primary' | 'danger'
+}
+
+export interface HostUIApi {
+  confirm(opts: ConfirmOptions): Promise<{ confirmed: boolean; extraChecked: boolean }>
+  openDrawer(opts: {
+    title: string
+    subtitle?: string
+    render: (props: { close: () => void }) => ReactNode
+  }): CleanupFn
+  toast(opts: { tone?: 'ok' | 'info' | 'warn' | 'error'; message: string }): void
+}
+
+// ---------------- Bidirectional Capability & Slot Broker ----------------
+
+export interface ActionSlotContribution<TPayload = any> {
+  id: string
+  contributorId: string
+  target: string
+  label: string
+  icon?: string
+  when?: (payload: TPayload) => boolean
+  run: (payload: TPayload, ctx: WorkbenchModuleContext) => void | Promise<void>
+}
+
+export interface CapabilityBrokerClient {
+  provide<Req = any, Res = any>(
+    capabilityId: string,
+    handler: (input: Req, meta: { callerId: string }) => Promise<Res> | Res,
+  ): CleanupFn
+  isAvailable(capabilityId: string): boolean
+  call<Req = any, Res = any>(capabilityId: string, input?: Req, opts?: { timeoutMs?: number }): Promise<Res>
+}
+
+export interface SlotRegistryClient {
+  contributeAction<TPayload = any>(contribution: ActionSlotContribution<TPayload>): CleanupFn
+  getActions<TPayload = any>(targetSlot: string, payload?: TPayload): ActionSlotContribution<TPayload>[]
+  subscribe(cb: () => void): CleanupFn
+}
+
+// ---------------- Tier 2 Structured Sync Collection Client ----------------
+
+export interface CollectionRecord<T = Record<string, any>> {
+  module_id: string
+  collection: string
+  record_id: string
+  body: T
+  idx_str_1?: string
+  idx_str_2?: string
+  idx_num_1?: number
+  local_only?: boolean
+  updated_at: string
+}
+
+export interface CollectionClient<T = Record<string, any>> {
+  list(filter?: { idxStr1?: string; idxStr2?: string }): Promise<CollectionRecord<T>[]>
+  get(recordId: string): Promise<CollectionRecord<T> | null>
+  put(recordId: string, body: T, opts?: { idxStr1?: string; idxStr2?: string; idxNum1?: number; localOnly?: boolean }): Promise<void>
+  remove(recordId: string): Promise<void>
+}
+
+export interface WorkbenchModuleContext {
+  readonly moduleId: string
+  readonly brand: BrandPayload
+  readonly theme: 'light' | 'dark'
+  readonly ui: HostUIApi
+  readonly media: MediaServiceApi
+  readonly capabilities: CapabilityBrokerClient
+  readonly slots: SlotRegistryClient
+  navigate(target: RouteTarget): void
+  collection<T = Record<string, any>>(name: string): CollectionClient<T>
+  apiFetch<T = any>(path: string, init?: RequestInit): Promise<T>
+}
+
+// ---------------- Declarative Module UI Registration ----------------
+
+export interface NavItemSpec {
+  id: string
+  label: string
+  badge?: string | number
+}
+
+export interface CommandSpec {
+  id: string
+  title: string
+  sub?: string
+  run: (ctx: WorkbenchModuleContext) => void
+}
+
+export interface WorkbenchModuleUI {
+  id: string
+  title: string
+  subtitle?: string
+  icon?: string
+  group?: string
+  /** Optional lazy activation triggers (defaults to onPage:<id>). */
+  activationEvents?: string[]
+  navItems?: NavItemSpec[]
+  commands?: CommandSpec[]
+  /** Called once when the module is activated to register capabilities or cross-module slot actions. */
+  setup?: (ctx: WorkbenchModuleContext) => CleanupFn | void
+  Page?: ComponentType<{ ctx: WorkbenchModuleContext; activeTab: string; onSelectTab: (tab: string) => void }>
+  HomeWidgets?: Record<string, ComponentType<{ ctx: WorkbenchModuleContext; span: number }>>
+}
+
+// ---------------- Sandbox Iframe postMessage Bridge SDK ----------------
+
+export interface EmbedBridgeConnection {
+  getTheme(): 'light' | 'dark'
+  onThemeChange(cb: (theme: 'light' | 'dark') => void): CleanupFn
+  notify(title: string, detail?: string): void
+  callCapability<Req = any, Res = any>(capabilityId: string, input: Req): Promise<Res>
+}
+
+export function connectEmbedBridge(targetOrigin = '*'): Promise<EmbedBridgeConnection> {
+  return new Promise((resolve) => {
+    let currentTheme: 'light' | 'dark' = 'light'
+    const listeners = new Set<(t: 'light' | 'dark') => void>()
+    const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+    let nonce = ''
+
+    const onMessage = (ev: MessageEvent) => {
+      const msg = ev.data
+      if (!msg || typeof msg !== 'object' || msg.ns !== 'workbench-embed-v1') return
+      if (msg.type === 'init') {
+        nonce = msg.nonce || ''
+        currentTheme = msg.theme === 'dark' ? 'dark' : 'light'
+        document.documentElement.dataset.theme = currentTheme
+        if (msg.tokens && typeof msg.tokens === 'object') {
+          for (const [k, v] of Object.entries(msg.tokens)) {
+            document.documentElement.style.setProperty(k, String(v))
+          }
+        }
+        resolve(conn)
+      } else if (msg.type === 'theme') {
+        currentTheme = msg.theme === 'dark' ? 'dark' : 'light'
+        document.documentElement.dataset.theme = currentTheme
+        listeners.forEach((fn) => fn(currentTheme))
+      } else if (msg.type === 'rpc-result' && msg.reqId) {
+        const req = pending.get(msg.reqId)
+        if (req) {
+          pending.delete(msg.reqId)
+          if (msg.error) req.reject(new Error(msg.error))
+          else req.resolve(msg.result)
+        }
+      }
+    }
+
+    window.addEventListener('message', onMessage)
+
+    const conn: EmbedBridgeConnection = {
+      getTheme: () => currentTheme,
+      onThemeChange: (cb) => {
+        listeners.add(cb)
+        return () => listeners.delete(cb)
+      },
+      notify: (title, detail) => {
+        window.parent.postMessage({ ns: 'workbench-embed-v1', nonce, type: 'notify', title, detail }, targetOrigin)
+      },
+      callCapability: (capabilityId, input) => {
+        const reqId = Math.random().toString(36).slice(2)
+        return new Promise((res, rej) => {
+          pending.set(reqId, { resolve: res, reject: rej })
+          window.parent.postMessage(
+            { ns: 'workbench-embed-v1', nonce, type: 'call-cap', reqId, capabilityId, input },
+            targetOrigin,
+          )
+        })
+      },
+    }
+
+    window.parent.postMessage({ ns: 'workbench-embed-v1', type: 'ready' }, targetOrigin)
+  })
+}
