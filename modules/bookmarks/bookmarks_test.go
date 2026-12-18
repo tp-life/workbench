@@ -14,10 +14,10 @@ import (
 func TestBookmarksModuleAndCapabilityBroker(t *testing.T) {
 	dir := t.TempDir()
 	app, err := workbench.New(workbench.BrandConfig{
-		AppID:       "starter-hub-test",
-		AppName:     "StarterHub Test",
-		DefaultAddr: "127.0.0.1:0",
-		DataDir:     dir,
+		AppID:          "starter-hub-test",
+		AppName:        "StarterHub Test",
+		DefaultAddr:    "127.0.0.1:0",
+		DefaultDataDir: dir,
 	})
 	if err != nil {
 		t.Fatalf("workbench.New: %v", err)
