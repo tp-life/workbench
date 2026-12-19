@@ -29,7 +29,9 @@ import {
 } from 'lucide-react'
 import { Card, Dialog, Drawer, EmptyState, Pill, StatGrid, Switch } from '@workbench/ui'
 import type {
+  BlobStoreClient,
   BrandPayload,
+  BrokerTopologySnapshot,
   CleanupFn,
   CollectionClient,
   RouteTarget,
@@ -39,7 +41,8 @@ import type {
 } from '@workbench/sdk'
 import { HostUIProvider, useHostUI } from './hostUI'
 import { MediaProvider, useMedia } from './media'
-import { WorkbenchBrokerRuntime, type RemoteCapabilityInfo } from './broker'
+import { WorkbenchBrokerRuntime } from './broker'
+import { CapabilityBusPanel } from './CapabilityBusPanel'
 
 interface BackendSettingField {
   key: string
@@ -144,6 +147,8 @@ function createCollectionClient<T = Record<string, any>>(moduleId: string, colle
       const qs = new URLSearchParams()
       if (filter?.idxStr1) qs.set('idx_str_1', filter.idxStr1)
       if (filter?.idxStr2) qs.set('idx_str_2', filter.idxStr2)
+      if (filter?.q) qs.set('q', filter.q)
+      if (filter?.orderBy) qs.set('order_by', filter.orderBy)
       const q = qs.toString()
       const res = await jsonFetch<{ records: any[] }>(`${base}${q ? `?${q}` : ''}`)
       return res.records || []
@@ -163,12 +168,44 @@ function createCollectionClient<T = Record<string, any>>(moduleId: string, colle
           idx_str_1: opts?.idxStr1 || '',
           idx_str_2: opts?.idxStr2 || '',
           idx_num_1: opts?.idxNum1 || 0,
+          search_text: opts?.searchText || '',
           local_only: Boolean(opts?.localOnly),
         }),
       })
     },
     async remove(recordId) {
       await jsonFetch(`${base}/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+    },
+  }
+}
+
+function createBlobClient(moduleId: string): BlobStoreClient {
+  const base = `/api/blobs/v1/${encodeURIComponent(moduleId)}`
+  return {
+    async put(data, mimeType) {
+      const bodyPayload: BodyInit =
+        data instanceof Uint8Array
+          ? new Blob([data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer], {
+              type: mimeType || 'application/octet-stream',
+            })
+          : data instanceof ArrayBuffer
+            ? new Blob([data], { type: mimeType || 'application/octet-stream' })
+            : data
+      const resp = await fetch(base, {
+        method: 'POST',
+        headers: {
+          'Content-Type': mimeType || (data instanceof Blob && data.type ? data.type : 'application/octet-stream'),
+        },
+        body: bodyPayload,
+      })
+      const out = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(out.error || `Blob upload HTTP ${resp.status}`)
+      }
+      return out
+    },
+    url(sha256) {
+      return `${base}/${encodeURIComponent(sha256)}`
     },
   }
 }
@@ -253,6 +290,7 @@ function ShellInner({
       media,
       capabilities: brokerRef.current!.clientFor(moduleId),
       slots: brokerRef.current!.slotsFor(moduleId),
+      blobs: createBlobClient(moduleId),
       navigate: onNavigate,
       collection: <T = Record<string, any>,>(name: string) => createCollectionClient<T>(moduleId, name),
       apiFetch: <T = any,>(path: string, init?: RequestInit) => jsonFetch<T>(path, init),
@@ -261,13 +299,13 @@ function ShellInner({
   )
 
   const refreshWorkspace = useCallback(async () => {
-    const [modRes, wsRes, actRes, capRes, setRes] = await Promise.all([
+    const [modRes, wsRes, actRes, topoRes, setRes] = await Promise.all([
       jsonFetch<{ manifests: BackendManifest[] }>('/api/modules'),
       jsonFetch<{ summaries: ModuleSummary[]; blocks: WorkspaceBlockMeta[]; layout: WorkspaceLayout }>(
         '/api/workspace/summary',
       ),
       jsonFetch<{ items: ActivityItem[]; unread: number }>('/api/activity'),
-      jsonFetch<{ capabilities: RemoteCapabilityInfo[] }>('/api/broker/v1/capabilities'),
+      jsonFetch<BrokerTopologySnapshot>('/api/broker/v1/topology'),
       jsonFetch<{ module_settings: Record<string, Record<string, any>> }>('/api/settings'),
     ])
     setManifests(modRes.manifests || [])
@@ -277,7 +315,7 @@ function ShellInner({
     setActivities(actRes.items || [])
     setUnreadCount(actRes.unread || 0)
     setModuleSettings(setRes.module_settings || {})
-    brokerRef.current?.syncRemoteCapabilities(capRes.capabilities || [])
+    brokerRef.current?.syncTopology(topoRes)
   }, [])
 
   useEffect(() => {
@@ -1072,9 +1110,9 @@ function ShellInner({
       <Dialog
         open={settingsOpen}
         title={`${brand.app_name} · 统一设置中心`}
-        subtitle="宿主外观、安全访问口令、模块热插拔开关与声明式模块配置"
+        subtitle="宿主外观、安全访问口令、模块热插拔开关与能力总线实时拓扑"
         onClose={() => setSettingsOpen(false)}
-        maxWidth={640}
+        maxWidth={700}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
           {/* Section 1: Theme */}
@@ -1244,6 +1282,15 @@ function ShellInner({
                 })}
               </div>
             )}
+          </section>
+
+          {/* Section 4: Live Capability & Slot Bus Topology */}
+          <section style={{ borderTop: '1px solid var(--color-hairline)', paddingTop: 16 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 6 }}>4. 模块能力与插槽总线实时拓扑</div>
+            <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginBottom: 12 }}>
+              实时映射所有已激活模块注册的版本化能力、四重防越权门控状态、插槽注入数及累计跨模块调用计数。
+            </div>
+            {brokerRef.current && <CapabilityBusPanel runtime={brokerRef.current} />}
           </section>
         </div>
       </Dialog>

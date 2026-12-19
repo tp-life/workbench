@@ -8,6 +8,8 @@ export { WorkbenchRoot } from './ShellApp'
 export { MediaProvider, useMedia } from './media'
 export { HostUIProvider, useHostUI } from './hostUI'
 export { WorkbenchBrokerRuntime } from './broker'
+export { SlotActionBar, SlotCardHost } from './SlotHost'
+export { CapabilityBusPanel } from './CapabilityBusPanel'
 
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]

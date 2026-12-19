@@ -1,7 +1,8 @@
 /**
  * @workbench/sdk — Unified TypeScript contracts for the Workbench Host Kernel:
- * - Manifest v2 (Capabilities, Typed Slots, Activation Events)
- * - Module Registration & Host Context (ctx.ui, ctx.media, ctx.capabilities, ctx.slots, ctx.db)
+ * - Manifest v2 (Capabilities, Typed Action & Shadow DOM Card Slots, Activation Events)
+ * - Module Registration & Host Context (ctx.ui, ctx.media, ctx.capabilities, ctx.slots, ctx.collection, ctx.blobs)
+ * - Live Capability & Slot Topology Snapshot Types
  * - Sandbox Iframe postMessage Bridge SDK (DashbordEmbed)
  */
 
@@ -106,22 +107,89 @@ export interface ActionSlotContribution<TPayload = any> {
   run: (payload: TPayload, ctx: WorkbenchModuleContext) => void | Promise<void>
 }
 
+export interface CardSlotContribution<TPayload = any> {
+  id: string
+  contributorId: string
+  target: string
+  title: string
+  /** Optional CSS injected into the isolated ShadowRoot alongside inherited --color-* / --radius-* tokens. */
+  shadowCss?: string
+  when?: (payload: TPayload) => boolean
+  mount: (
+    shadowRoot: ShadowRoot,
+    container: HTMLElement,
+    payload: TPayload,
+    ctx: WorkbenchModuleContext,
+  ) => CleanupFn | void
+}
+
+export interface BrokerCapabilityStatus {
+  id: string
+  title: string
+  description?: string
+  effect?: string
+  visibility?: string
+  required_host_cap?: string
+  permission_label?: string
+  provider_id: string
+  available: boolean
+  call_count: number
+  last_called_at?: string
+  last_caller?: string
+  consumers: string[]
+}
+
+export interface BrokerSlotTopology {
+  id: string
+  title: string
+  kind: string
+  description?: string
+  owner_id: string
+  owner_available: boolean
+  contributions: {
+    contributor_id: string
+    contribution: {
+      target: string
+      id: string
+      label: string
+      icon?: string
+      kind?: string
+    }
+  }[]
+}
+
+export interface BrokerTopologySnapshot {
+  capabilities: BrokerCapabilityStatus[]
+  slots: BrokerSlotTopology[]
+  stats: {
+    total_capabilities: number
+    available_capabilities: number
+    total_slots: number
+    total_calls: number
+  }
+}
+
 export interface CapabilityBrokerClient {
   provide<Req = any, Res = any>(
     capabilityId: string,
     handler: (input: Req, meta: { callerId: string }) => Promise<Res> | Res,
   ): CleanupFn
   isAvailable(capabilityId: string): boolean
+  onAvailabilityChange(capabilityId: string, cb: (available: boolean) => void): CleanupFn
   call<Req = any, Res = any>(capabilityId: string, input?: Req, opts?: { timeoutMs?: number }): Promise<Res>
+  getTopology(): BrokerTopologySnapshot | null
+  refreshTopology(): Promise<BrokerTopologySnapshot | null>
 }
 
 export interface SlotRegistryClient {
   contributeAction<TPayload = any>(contribution: ActionSlotContribution<TPayload>): CleanupFn
   getActions<TPayload = any>(targetSlot: string, payload?: TPayload): ActionSlotContribution<TPayload>[]
+  contributeCard<TPayload = any>(contribution: CardSlotContribution<TPayload>): CleanupFn
+  getCards<TPayload = any>(targetSlot: string, payload?: TPayload): CardSlotContribution<TPayload>[]
   subscribe(cb: () => void): CleanupFn
 }
 
-// ---------------- Tier 2 Structured Sync Collection Client ----------------
+// ---------------- Tier 2 Structured Sync Collection & Content-Addressed Blobs ----------------
 
 export interface CollectionRecord<T = Record<string, any>> {
   module_id: string
@@ -131,15 +199,43 @@ export interface CollectionRecord<T = Record<string, any>> {
   idx_str_1?: string
   idx_str_2?: string
   idx_num_1?: number
+  search_text?: string
   local_only?: boolean
   updated_at: string
 }
 
 export interface CollectionClient<T = Record<string, any>> {
-  list(filter?: { idxStr1?: string; idxStr2?: string }): Promise<CollectionRecord<T>[]>
+  list(filter?: {
+    idxStr1?: string
+    idxStr2?: string
+    q?: string
+    orderBy?: 'updated_desc' | 'idx_num_desc' | 'idx_num_asc'
+  }): Promise<CollectionRecord<T>[]>
   get(recordId: string): Promise<CollectionRecord<T> | null>
-  put(recordId: string, body: T, opts?: { idxStr1?: string; idxStr2?: string; idxNum1?: number; localOnly?: boolean }): Promise<void>
+  put(
+    recordId: string,
+    body: T,
+    opts?: {
+      idxStr1?: string
+      idxStr2?: string
+      idxNum1?: number
+      searchText?: string
+      localOnly?: boolean
+    },
+  ): Promise<void>
   remove(recordId: string): Promise<void>
+}
+
+export interface BlobUploadResult {
+  sha256: string
+  mime: string
+  size_bytes: number
+  url: string
+}
+
+export interface BlobStoreClient {
+  put(data: Blob | ArrayBuffer | Uint8Array, mimeType?: string): Promise<BlobUploadResult>
+  url(sha256: string): string
 }
 
 export interface WorkbenchModuleContext {
@@ -150,6 +246,7 @@ export interface WorkbenchModuleContext {
   readonly media: MediaServiceApi
   readonly capabilities: CapabilityBrokerClient
   readonly slots: SlotRegistryClient
+  readonly blobs: BlobStoreClient
   navigate(target: RouteTarget): void
   collection<T = Record<string, any>>(name: string): CollectionClient<T>
   apiFetch<T = any>(path: string, init?: RequestInit): Promise<T>
