@@ -13,13 +13,15 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// ErrModuleDisabled is returned by cross-module sinks or Broker Gate 1 when the target module
+// has been disabled on this device via the feature switch.
 var ErrModuleDisabled = errors.New("module_disabled")
 
 const (
-	KindBuiltin   = "builtin"
-	KindPlugin    = "plugin"
-	KindConnector = "connector"
-	KindSystem    = "system"
+	KindBuiltin   = "builtin"   // first-party compiled Go feature module
+	KindPlugin    = "plugin"    // frontend ESM plugin
+	KindConnector = "connector" // external process connector
+	KindSystem    = "system"    // host infrastructure module
 )
 
 // Module is a top-level feature registered into a Workbench application.
@@ -30,6 +32,7 @@ type Module interface {
 }
 
 // Lifecycle is optionally implemented by modules with pausable background workers.
+// Start and Stop must be idempotent and safe to call repeatedly without leaking goroutines.
 type Lifecycle interface {
 	Start()
 	Stop()
@@ -67,19 +70,21 @@ type HomeContributor interface {
 	HomeBlocks() []HomeBlockSpec
 }
 
-// CapabilitySpec declares a data query or action exposed to other modules through the Broker.
+// CapabilitySpec declares a versioned cross-module capability (<module>.<action>.v<N>) exposed via CapabilityBroker.
 type CapabilitySpec struct {
-	ID              string `json:"id"`                         // "<module>.<action>.v<N>"
+	ID              string `json:"id"`
 	Title           string `json:"title"`
 	Description     string `json:"description,omitempty"`
-	Effect          string `json:"effect,omitempty"`           // "read" | "write" | "privileged"
-	Visibility      string `json:"visibility,omitempty"`       // "public" | "compiled_only"
+	Effect          string `json:"effect,omitempty"`            // "read" | "write" | "privileged"
+	Visibility      string `json:"visibility,omitempty"`        // "public" | "compiled_only"
+	RequiredHostCap string `json:"required_host_cap,omitempty"` // optional host capability gate
 	PermissionLabel string `json:"permission_label,omitempty"`
 }
 
-// SlotSpec declares a typed extension slot where other modules may contribute actions or cards.
+// SlotSpec declares a typed extension slot where other modules or plugins may contribute actions,
+// slash commands, data sources, or ShadowRoot-isolated cards.
 type SlotSpec struct {
-	ID          string `json:"id"`   // e.g. "bookmarks.item.actions"
+	ID          string `json:"id"`
 	Title       string `json:"title"`
 	Kind        string `json:"kind"` // "action" | "slash-command" | "data-source" | "card"
 	Description string `json:"description,omitempty"`
@@ -112,6 +117,7 @@ type SlotContribution struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
 	Icon   string `json:"icon,omitempty"`
+	Kind   string `json:"kind,omitempty"`
 }
 
 // PageSpec describes a primary sidebar rail entry.
@@ -124,7 +130,7 @@ type PageSpec struct {
 
 // Manifest is the unified Manifest v2 descriptor reported by GET /api/modules.
 type Manifest struct {
-	ManifestVersion  int                  `json:"manifest_version"`
+	ManifestVersion  int                  `json:"manifest_version,omitempty"`
 	ID               string               `json:"id"`
 	Title            string               `json:"title"`
 	Description      string               `json:"description,omitempty"`
@@ -146,10 +152,13 @@ type Manifest struct {
 	SlotItems        []SlotContribution   `json:"slot_items,omitempty"`
 }
 
+// Describer is optionally implemented by modules to provide a richer manifest.
 type Describer interface {
 	Manifest() Manifest
 }
 
+// Describe returns m's manifest, falling back to a builtin default and populating HomeBlocks
+// automatically when m implements HomeContributor.
 func Describe(m Module) Manifest {
 	man := Manifest{
 		ManifestVersion: 2,
@@ -184,12 +193,26 @@ func Describe(m Module) Manifest {
 	return man
 }
 
+// ManifestProvider is implemented by modules that host several UI modules (e.g. connector managers).
+type ManifestProvider interface {
+	Manifests() []Manifest
+}
+
+// RootMounter is implemented by modules serving routes outside /api (e.g. static plugin package files).
+// auth is the panel's API authentication middleware and must guard every such route.
 type RootMounter interface {
 	MountRoot(r chi.Router, auth func(http.Handler) http.Handler)
 }
 
+// UngatedMounter is optionally implemented by modules that expose shared cross-module API routes
+// that remain reachable even when the owning feature module is disabled.
 type UngatedMounter interface {
 	MountUngated(r chi.Router)
+}
+
+// APIHandlerAware is implemented by modules that re-dispatch requests to other modules' handlers.
+type APIHandlerAware interface {
+	SetAPIHandler(h http.Handler)
 }
 
 // ---------------- Workbench Summary & Status Tones ----------------
@@ -269,7 +292,7 @@ func Collect(ctx context.Context, timeout time.Duration, s Summarizer) (Summary,
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				ch <- res{err: fmt.Errorf("summary panic: %v", r)}
+				ch <- res{err: fmt.Errorf("获取摘要异常: %v", r)}
 			}
 		}()
 		sum, err := s.Summary(ctx)
@@ -279,6 +302,38 @@ func Collect(ctx context.Context, timeout time.Duration, s Summarizer) (Summary,
 	case out := <-ch:
 		return out.sum, out.err
 	case <-ctx.Done():
-		return Summary{}, errors.New("summary timeout")
+		return Summary{}, errors.New("获取摘要超时")
 	}
+}
+
+// ---------------- Weekly Review Reporting Contract ----------------
+
+// WeeklyMetric is one quantitative KPI compared between this week and last week.
+type WeeklyMetric struct {
+	Label      string `json:"label"`
+	Current    int    `json:"current"`
+	Previous   int    `json:"previous"`
+	Unit       string `json:"unit,omitempty"`
+	NoPrevious bool   `json:"no_previous,omitempty"`
+}
+
+// WeeklyListItem is one highlight row in a module's weekly review section.
+type WeeklyListItem struct {
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// WeeklySection is one module's structured contribution to the Weekly Review.
+type WeeklySection struct {
+	Module    string                      `json:"module"`
+	Title     string                      `json:"title"`
+	LocalOnly bool                        `json:"local_only,omitempty"`
+	Error     string                      `json:"error,omitempty"`
+	Metrics   []WeeklyMetric              `json:"metrics"`
+	Lists     map[string][]WeeklyListItem `json:"lists,omitempty"`
+}
+
+// WeeklyReporter is optionally implemented by modules that contribute metrics to the weekly review.
+type WeeklyReporter interface {
+	WeeklyStats(ctx context.Context, from, to time.Time) (WeeklySection, error)
 }

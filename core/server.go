@@ -24,8 +24,10 @@ import (
 	"github.com/tp-life/dashbord/pkg/workbench/broker"
 	"github.com/tp-life/dashbord/pkg/workbench/datadir"
 	"github.com/tp-life/dashbord/pkg/workbench/events"
+	"github.com/tp-life/dashbord/pkg/workbench/extensions"
 	"github.com/tp-life/dashbord/pkg/workbench/httpx"
 	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/dashbord/pkg/workbench/moduledata"
 	"github.com/tp-life/dashbord/pkg/workbench/store"
 	"github.com/tp-life/dashbord/pkg/workbench/webui"
 	"github.com/tp-life/dashbord/pkg/workbench/workspace"
@@ -56,6 +58,8 @@ type Server struct {
 	Store        *store.Store
 	Bus          *events.Bus
 	Broker       *broker.Broker
+	Blobs        *moduledata.Service
+	Extensions   *extensions.Host
 	Workspace    *workspace.Engine
 	Modules      []module.Module
 
@@ -71,6 +75,8 @@ func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, 
 		Store:        st,
 		Bus:          bus,
 		Broker:       brk,
+		Blobs:        moduledata.New(st, brand.DataDir),
+		Extensions:   extensions.New(st, brk, bus, brand.DataDir),
 		Workspace:    ws,
 		Modules:      mods,
 		sessions:     make(map[string]time.Time),
@@ -145,6 +151,12 @@ func (s *Server) Router() http.Handler {
 		if s.Broker != nil {
 			s.Broker.Mount(r)
 		}
+		if s.Blobs != nil {
+			s.Blobs.Mount(r)
+		}
+		if s.Extensions != nil {
+			s.Extensions.Mount(r)
+		}
 		if s.Workspace != nil {
 			s.Workspace.Mount(r)
 		}
@@ -172,6 +184,9 @@ func (s *Server) Router() http.Handler {
 		}
 	})
 
+	if s.Extensions != nil {
+		s.Extensions.MountRoot(r, s.authMiddleware)
+	}
 	for _, m := range s.Modules {
 		if rm, ok := m.(module.RootMounter); ok {
 			rm.MountRoot(r, s.authMiddleware)
@@ -529,6 +544,8 @@ func (s *Server) handleQueryCollection(w http.ResponseWriter, r *http.Request) {
 	items, err := s.Store.QueryModuleRecords(modID, col, store.RecordQuery{
 		IdxStr1: r.URL.Query().Get("idx_str_1"),
 		IdxStr2: r.URL.Query().Get("idx_str_2"),
+		Search:  r.URL.Query().Get("q"),
+		OrderBy: r.URL.Query().Get("order_by"),
 	})
 	if err != nil {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
@@ -555,12 +572,13 @@ func (s *Server) handlePutRecord(w http.ResponseWriter, r *http.Request) {
 	col := chi.URLParam(r, "collection")
 	recID := chi.URLParam(r, "recordID")
 	var body struct {
-		Body      map[string]any    `json:"body"`
-		Secrets   map[string]string `json:"secrets,omitempty"`
-		IdxStr1   string            `json:"idx_str_1,omitempty"`
-		IdxStr2   string            `json:"idx_str_2,omitempty"`
-		IdxNum1   float64           `json:"idx_num_1,omitempty"`
-		LocalOnly bool              `json:"local_only,omitempty"`
+		Body       map[string]any    `json:"body"`
+		Secrets    map[string]string `json:"secrets,omitempty"`
+		IdxStr1    string            `json:"idx_str_1,omitempty"`
+		IdxStr2    string            `json:"idx_str_2,omitempty"`
+		IdxNum1    float64           `json:"idx_num_1,omitempty"`
+		SearchText string            `json:"search_text,omitempty"`
+		LocalOnly  bool              `json:"local_only,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, store.MaxRecordBytes+4096)).Decode(&body); err != nil {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
@@ -575,6 +593,7 @@ func (s *Server) handlePutRecord(w http.ResponseWriter, r *http.Request) {
 		IdxStr1:    body.IdxStr1,
 		IdxStr2:    body.IdxStr2,
 		IdxNum1:    body.IdxNum1,
+		SearchText: body.SearchText,
 		LocalOnly:  body.LocalOnly,
 	}
 	if err := s.Store.UpsertModuleRecord(rec, ""); err != nil {

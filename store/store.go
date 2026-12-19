@@ -64,8 +64,9 @@ type ActivityItem struct {
 }
 
 type Store struct {
-	db     *sql.DB
-	cipher *crypto.Cipher
+	db      *sql.DB
+	cipher  *crypto.Cipher
+	hasFTS5 bool
 }
 
 func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
@@ -232,6 +233,7 @@ CREATE TABLE IF NOT EXISTS module_records (
     idx_str_1     TEXT NOT NULL DEFAULT '',
     idx_str_2     TEXT NOT NULL DEFAULT '',
     idx_num_1     REAL NOT NULL DEFAULT 0,
+    search_text   TEXT NOT NULL DEFAULT '',
     local_only    INTEGER NOT NULL DEFAULT 0,
     created_at    DATETIME NOT NULL,
     updated_at    DATETIME NOT NULL,
@@ -239,9 +241,24 @@ CREATE TABLE IF NOT EXISTS module_records (
 );
 CREATE INDEX IF NOT EXISTS idx_mod_rec_s1 ON module_records(module_id, collection, idx_str_1, idx_num_1 DESC);
 CREATE INDEX IF NOT EXISTS idx_mod_rec_s2 ON module_records(module_id, collection, idx_str_2, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS module_blobs (
+    sha256     TEXT PRIMARY KEY,
+    module_id  TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mime_type  TEXT NOT NULL DEFAULT 'application/octet-stream',
+    synced     INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_at DESC);
 `
 	if _, err := s.db.Exec(kernelDDL); err != nil {
 		return fmt.Errorf("migrate kernel tables: %w", err)
+	}
+	// Idempotent column & FTS5 upgrade for existing v1 databases.
+	_, _ = s.db.Exec(`ALTER TABLE module_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''`)
+	if _, ftsErr := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`); ftsErr == nil {
+		s.hasFTS5 = true
 	}
 	if uv < KernelSchemaVersion {
 		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, KernelSchemaVersion)); err != nil {

@@ -1,8 +1,11 @@
 // Package broker implements the Capability & Slot Broker for the Workbench Host Kernel.
 //
-// It decouples cross-module communication so modules never hold struct pointers to one another,
-// enforces 4-gate anti-Confused-Deputy authorization, detects synchronous call cycles, and mounts
-// /api/broker/v1/* endpoints for frontend modules, ESM plugins, and external connectors.
+// Modules register versioned capabilities (<module>.<action>.v<N>) and typed extension slots
+// without holding concrete struct pointers to each other. Every cross-module call passes four
+// security gates (module active check, compiled_only visibility isolation, explicit cap:<id>
+// caller grant, and host capability/profile gate), cycle/depth bounds (MaxCallDepth = 4),
+// timeout/panic isolation, zero-copy local fast-path (CallLocal), and live telemetry exposed
+// at /api/broker/v1/*.
 package broker
 
 import (
@@ -23,8 +26,8 @@ import (
 
 const (
 	MaxCallDepth   = 4
-	DefaultTimeout = 5 * time.Second
-	MaxTimeout     = 30 * time.Second
+	DefaultTimeout = 10 * time.Second
+	MaxTimeout     = 45 * time.Second
 )
 
 var (
@@ -34,33 +37,46 @@ var (
 	ErrCapabilityTimeout     = errors.New("ERR_CAPABILITY_TIMEOUT")
 )
 
-var capIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9_.]+\.v[1-9][0-9]*$`)
+var CapIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9_.]+\.v[1-9][0-9]*$`)
 
-// Caller describes the module invoking a capability.
-type Caller struct {
-	ID       string   // e.g. "pomodoro" or "shell"
-	Kind     string   // module.KindBuiltin | module.KindPlugin | module.KindConnector | module.KindSystem
-	Grants   []string // granted permissions for non-builtin callers, e.g. ["cap:bookmarks.quick_save.v1"]
-	Internal bool     // true when invoked by trusted compiled Go code or the authenticated panel owner UI
+// ValidCapabilityID reports whether id matches <module>.<domain_action>.v<N>.
+func ValidCapabilityID(id string) bool {
+	return CapIDPattern.MatchString(id)
 }
 
+// Caller identifies the invoking module, plugin, or external connector.
+type Caller struct {
+	ID       string   `json:"id"`
+	Kind     string   `json:"kind"` // module.KindBuiltin | module.KindPlugin | module.KindConnector | module.KindSystem
+	Grants   []string `json:"grants,omitempty"`
+	Internal bool     `json:"-"` // true when invoked by compiled Go modules or authenticated panel UI
+}
+
+// BuiltinCaller constructs a trusted compiled-module Caller descriptor.
+func BuiltinCaller(id string) Caller {
+	return Caller{ID: id, Kind: module.KindBuiltin, Internal: true}
+}
+
+// HandlerFunc handles JSON-serialized capability invocations (HTTP / plugin / cross-module).
 type HandlerFunc func(ctx context.Context, caller Caller, input json.RawMessage) (any, error)
 
+// LocalHandlerFunc handles zero-copy in-process Go capability invocations while still passing all 4 security gates.
+type LocalHandlerFunc func(ctx context.Context, caller Caller, arg any) (any, error)
+
 type registeredCap struct {
-	providerID string
-	spec       module.CapabilitySpec
-	handler    HandlerFunc
+	providerID   string
+	spec         module.CapabilitySpec
+	handler      HandlerFunc
+	localHandler LocalHandlerFunc
+	callCount    int64
+	lastCalledAt time.Time
+	lastCaller   string
+	consumers    map[string]bool
 }
 
-type chainKey struct{}
-
-type Broker struct {
-	mu             sync.RWMutex
-	caps           map[string]registeredCap
-	slots          map[string]module.SlotSpec
-	slotItems      map[string][]RegisteredSlotItem
-	moduleEnabled  func(id string) bool
-	allowPrivExec  func() bool
+type RegisteredSlot struct {
+	OwnerID string          `json:"owner_id"`
+	Spec    module.SlotSpec `json:"spec"`
 }
 
 type RegisteredSlotItem struct {
@@ -68,19 +84,83 @@ type RegisteredSlotItem struct {
 	Contribution  module.SlotContribution `json:"contribution"`
 }
 
-func New(moduleEnabled func(id string) bool, allowPrivExec func() bool) *Broker {
+type chainKey struct{}
+
+// Broker coordinates capabilities and typed extension slots across builtin modules, plugins, and connectors.
+type Broker struct {
+	mu               sync.RWMutex
+	caps             map[string]*registeredCap
+	pendingConsumers map[string]map[string]bool
+	slots            map[string]RegisteredSlot
+	slotItems        map[string][]RegisteredSlotItem
+	moduleEnabled    func(id string) bool
+	allowPrivExec    func() bool
+	hostCapCheck     func(hostCap string) error
+}
+
+var (
+	_ module.Module    = (*Broker)(nil)
+	_ module.Describer = (*Broker)(nil)
+)
+
+// New creates a CapabilityBroker. The optional third argument supplies a host-capability check
+// (Gate 4 `RequiredHostCap`); omitting it keeps 2-argument callers backward-compatible.
+func New(
+	moduleEnabled func(id string) bool,
+	allowPrivExec func() bool,
+	hostCapCheck ...func(hostCap string) error,
+) *Broker {
+	var hcc func(string) error
+	if len(hostCapCheck) > 0 {
+		hcc = hostCapCheck[0]
+	}
 	return &Broker{
-		caps:          make(map[string]registeredCap),
-		slots:         make(map[string]module.SlotSpec),
-		slotItems:     make(map[string][]RegisteredSlotItem),
-		moduleEnabled: moduleEnabled,
-		allowPrivExec: allowPrivExec,
+		caps:             make(map[string]*registeredCap),
+		pendingConsumers: make(map[string]map[string]bool),
+		slots:            make(map[string]RegisteredSlot),
+		slotItems:        make(map[string][]RegisteredSlotItem),
+		moduleEnabled:    moduleEnabled,
+		allowPrivExec:    allowPrivExec,
+		hostCapCheck:     hcc,
 	}
 }
 
-// Provide registers a versioned capability handler owned by providerID.
+func (b *Broker) ID() string { return "broker" }
+
+func (b *Broker) Manifest() module.Manifest {
+	return module.Manifest{
+		ManifestVersion: 2,
+		ID:              "broker",
+		Title:           "模块能力与插槽总线",
+		Description:     "跨模块版本化能力路由、四重防越权门控与类型化扩展槽注册表",
+		Kind:            module.KindSystem,
+		Enabled:         true,
+		State:           "ok",
+	}
+}
+
+func (b *Broker) Close() error { return nil }
+
+// SetHostCapCheck configures or updates the Gate 4 host-capability verifier.
+func (b *Broker) SetHostCapCheck(fn func(hostCap string) error) {
+	b.mu.Lock()
+	b.hostCapCheck = fn
+	b.mu.Unlock()
+}
+
+// Provide registers a JSON capability handler owned by providerID.
 func (b *Broker) Provide(providerID string, spec module.CapabilitySpec, handler HandlerFunc) error {
-	if !capIDRe.MatchString(spec.ID) {
+	return b.ProvideWithLocal(providerID, spec, handler, nil)
+}
+
+// ProvideWithLocal registers both a JSON handler (for HTTP/plugins) and an optional zero-copy Go handler.
+func (b *Broker) ProvideWithLocal(
+	providerID string,
+	spec module.CapabilitySpec,
+	handler HandlerFunc,
+	localHandler LocalHandlerFunc,
+) error {
+	if !ValidCapabilityID(spec.ID) {
 		return fmt.Errorf("broker: invalid capability id %q (want <module>.<action>.v<N>)", spec.ID)
 	}
 	if spec.Visibility == "" {
@@ -91,59 +171,137 @@ func (b *Broker) Provide(providerID string, spec module.CapabilitySpec, handler 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.caps[spec.ID] = registeredCap{
-		providerID: providerID,
-		spec:       spec,
-		handler:    handler,
+	consumers := map[string]bool{}
+	if prev := b.caps[spec.ID]; prev != nil {
+		for k := range prev.consumers {
+			consumers[k] = true
+		}
+	}
+	if pending := b.pendingConsumers[spec.ID]; pending != nil {
+		for k := range pending {
+			consumers[k] = true
+		}
+		delete(b.pendingConsumers, spec.ID)
+	}
+	b.caps[spec.ID] = &registeredCap{
+		providerID:   providerID,
+		spec:         spec,
+		handler:      handler,
+		localHandler: localHandler,
+		consumers:    consumers,
 	}
 	return nil
 }
 
-// RegisterSlot declares a typed UI/data extension slot owned by a module.
-func (b *Broker) RegisterSlot(ownerID string, slot module.SlotSpec) {
+// DeclareConsumer records that consumerID depends on capabilityID (order-independent for topology visualization).
+func (b *Broker) DeclareConsumer(consumerID, capabilityID string) {
+	if consumerID == "" || capabilityID == "" {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.slots[slot.ID] = slot
+	if entry, ok := b.caps[capabilityID]; ok {
+		entry.consumers[consumerID] = true
+		return
+	}
+	if b.pendingConsumers[capabilityID] == nil {
+		b.pendingConsumers[capabilityID] = make(map[string]bool)
+	}
+	b.pendingConsumers[capabilityID][consumerID] = true
 }
 
-// ContributeSlot attaches an action/card contribution to a target slot.
-func (b *Broker) ContributeSlot(contributorID string, item module.SlotContribution) {
+// RegisterSlot declares an extension slot owned by ownerID.
+func (b *Broker) RegisterSlot(ownerID string, slot module.SlotSpec) {
+	if slot.ID == "" {
+		return
+	}
+	if slot.Kind == "" {
+		slot.Kind = "action"
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.slotItems[item.Target] = append(b.slotItems[item.Target], RegisteredSlotItem{
+	b.slots[slot.ID] = RegisteredSlot{OwnerID: ownerID, Spec: slot}
+}
+
+// ContributeSlot attaches a structured action / slash / card contribution to a target slot.
+func (b *Broker) ContributeSlot(contributorID string, item module.SlotContribution) {
+	if item.Target == "" || item.ID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	list := b.slotItems[item.Target]
+	filtered := make([]RegisteredSlotItem, 0, len(list)+1)
+	for _, existing := range list {
+		if existing.ContributorID == contributorID && existing.Contribution.ID == item.ID {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	b.slotItems[item.Target] = append(filtered, RegisteredSlotItem{
 		ContributorID: contributorID,
 		Contribution:  item,
 	})
 }
 
 func (b *Broker) isEnabled(id string) bool {
-	if id == "" || id == "shell" || b.moduleEnabled == nil {
+	if id == "" || id == "shell" || id == "broker" || b.moduleEnabled == nil {
 		return true
 	}
 	return b.moduleEnabled(id)
 }
 
-// Call executes capabilityID on behalf of caller after verifying all 4 security gates and cycle bounds.
-func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, input json.RawMessage) (any, error) {
+// LookupCapability returns the spec and availability of capabilityID, if registered.
+func (b *Broker) LookupCapability(capabilityID string) (module.CapabilitySpec, string, bool, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	entry, ok := b.caps[capabilityID]
+	if !ok {
+		return module.CapabilitySpec{}, "", false, false
+	}
+	avail := b.entryAvailableLocked(entry)
+	return entry.spec, entry.providerID, avail, true
+}
+
+func (b *Broker) entryAvailableLocked(entry *registeredCap) bool {
+	if !b.isEnabled(entry.providerID) {
+		return false
+	}
+	if entry.spec.Effect == "privileged" && b.allowPrivExec != nil && !b.allowPrivExec() {
+		return false
+	}
+	if entry.spec.RequiredHostCap != "" && b.hostCapCheck != nil {
+		if err := b.hostCapCheck(entry.spec.RequiredHostCap); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *Broker) checkGates(ctx context.Context, caller Caller, capabilityID string) (*registeredCap, context.Context, error) {
 	b.mu.RLock()
 	entry, exists := b.caps[capabilityID]
+	allowPriv := b.allowPrivExec
+	hostCapFn := b.hostCapCheck
 	b.mu.RUnlock()
 	if !exists {
-		return nil, fmt.Errorf("%w: %s is not registered", ErrCapabilityUnavailable, capabilityID)
+		return nil, ctx, fmt.Errorf("%w: %s is not registered", ErrCapabilityUnavailable, capabilityID)
 	}
 
 	// Gate 1: Both caller and provider modules must be active on this device.
 	if !b.isEnabled(caller.ID) || !b.isEnabled(entry.providerID) {
-		return nil, fmt.Errorf("%w: module disabled", ErrCapabilityUnavailable)
+		return nil, ctx, fmt.Errorf("%w: %w", ErrCapabilityUnavailable, module.ErrModuleDisabled)
 	}
 
-	// Gate 2: Visibility boundary ("compiled_only" blocks runtime plugins & external connectors).
-	if entry.spec.Visibility == "compiled_only" && !caller.Internal && caller.Kind != module.KindBuiltin && caller.Kind != module.KindSystem {
-		return nil, fmt.Errorf("%w: %s is restricted to compiled modules", ErrCapabilityDenied, capabilityID)
+	compiledCaller := caller.Internal || caller.Kind == module.KindBuiltin || caller.Kind == module.KindSystem
+
+	// Gate 2: Visibility boundary ("compiled_only" blocks runtime ESM plugins & external connectors).
+	if entry.spec.Visibility == "compiled_only" && !compiledCaller {
+		return nil, ctx, fmt.Errorf("%w: %s is restricted to compiled modules", ErrCapabilityDenied, capabilityID)
 	}
 
-	// Gate 3: Explicit capability grant check for untrusted/sandboxed callers (Confused-Deputy guard).
-	if !caller.Internal && caller.Kind != module.KindBuiltin && caller.Kind != module.KindSystem {
+	// Gate 3: Explicit user capability grant check for non-compiled callers (anti-Confused-Deputy).
+	if !compiledCaller {
 		wantGrant := "cap:" + capabilityID
 		granted := false
 		for _, g := range caller.Grants {
@@ -153,26 +311,54 @@ func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, i
 			}
 		}
 		if !granted {
-			return nil, fmt.Errorf("%w: caller %q lacks grant %q", ErrCapabilityDenied, caller.ID, wantGrant)
+			return nil, ctx, fmt.Errorf("%w: caller %q lacks permission %q", ErrCapabilityDenied, caller.ID, wantGrant)
 		}
 	}
 
-	// Gate 4: Host runtime profile gate (privileged capabilities blocked in server mode without ALLOW_EXEC).
-	if entry.spec.Effect == "privileged" && b.allowPrivExec != nil && !b.allowPrivExec() {
-		return nil, fmt.Errorf("%w: privileged capability %s disabled in current server profile", ErrCapabilityDenied, capabilityID)
+	// Gate 4: Host runtime profile & capability gate.
+	if entry.spec.Effect == "privileged" && allowPriv != nil && !allowPriv() {
+		return nil, ctx, fmt.Errorf("%w: privileged capability %s disabled in current profile", ErrCapabilityDenied, capabilityID)
+	}
+	if entry.spec.RequiredHostCap != "" && hostCapFn != nil {
+		if err := hostCapFn(entry.spec.RequiredHostCap); err != nil {
+			return nil, ctx, fmt.Errorf("%w: %v", ErrCapabilityDenied, err)
+		}
 	}
 
 	// Cycle & call-depth guard.
 	chain, _ := ctx.Value(chainKey{}).([]string)
 	if len(chain) >= MaxCallDepth {
-		return nil, fmt.Errorf("%w: max depth %d exceeded", ErrCapabilityCycle, MaxCallDepth)
+		return nil, ctx, fmt.Errorf("%w: max depth %d exceeded", ErrCapabilityCycle, MaxCallDepth)
 	}
 	for _, prev := range chain {
 		if prev == capabilityID {
-			return nil, fmt.Errorf("%w: %v -> %s", ErrCapabilityCycle, chain, capabilityID)
+			return nil, ctx, fmt.Errorf("%w: %v -> %s", ErrCapabilityCycle, chain, capabilityID)
 		}
 	}
 	nextCtx := context.WithValue(ctx, chainKey{}, append(append([]string(nil), chain...), capabilityID))
+	return entry, nextCtx, nil
+}
+
+func (b *Broker) recordTelemetry(entry *registeredCap, callerID string) {
+	b.mu.Lock()
+	entry.callCount++
+	entry.lastCalledAt = time.Now()
+	entry.lastCaller = callerID
+	if callerID != "" && callerID != "shell" && callerID != entry.providerID {
+		entry.consumers[callerID] = true
+	}
+	b.mu.Unlock()
+}
+
+// Call executes capabilityID with JSON payload on behalf of caller.
+func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, input json.RawMessage) (any, error) {
+	entry, nextCtx, err := b.checkGates(ctx, caller, capabilityID)
+	if err != nil {
+		return nil, err
+	}
+	if entry.handler == nil {
+		return nil, fmt.Errorf("%w: %s has no JSON handler", ErrCapabilityUnavailable, capabilityID)
+	}
 
 	if _, hasDeadline := nextCtx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -197,16 +383,43 @@ func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, i
 
 	select {
 	case out := <-ch:
+		if out.err == nil {
+			b.recordTelemetry(entry, caller.ID)
+		}
 		return out.val, out.err
 	case <-nextCtx.Done():
 		return nil, fmt.Errorf("%w: %s", ErrCapabilityTimeout, capabilityID)
 	}
 }
 
+// CallLocal executes capabilityID in-process using its typed LocalHandlerFunc (or JSON fallback) after all 4 gates.
+func (b *Broker) CallLocal(ctx context.Context, caller Caller, capabilityID string, arg any) (any, error) {
+	entry, nextCtx, err := b.checkGates(ctx, caller, capabilityID)
+	if err != nil {
+		return nil, err
+	}
+	if entry.localHandler != nil {
+		val, callErr := entry.localHandler(nextCtx, caller, arg)
+		if callErr == nil {
+			b.recordTelemetry(entry, caller.ID)
+		}
+		return val, callErr
+	}
+	raw, err := json.Marshal(arg)
+	if err != nil {
+		return nil, err
+	}
+	return b.Call(nextCtx, caller, capabilityID, raw)
+}
+
 type CapabilityStatus struct {
 	module.CapabilitySpec
-	ProviderID string `json:"provider_id"`
-	Available  bool   `json:"available"`
+	ProviderID   string   `json:"provider_id"`
+	Available    bool     `json:"available"`
+	CallCount    int64    `json:"call_count"`
+	LastCalledAt string   `json:"last_called_at,omitempty"`
+	LastCaller   string   `json:"last_caller,omitempty"`
+	Consumers    []string `json:"consumers"`
 }
 
 func (b *Broker) ListCapabilities() []CapabilityStatus {
@@ -214,17 +427,74 @@ func (b *Broker) ListCapabilities() []CapabilityStatus {
 	defer b.mu.RUnlock()
 	out := make([]CapabilityStatus, 0, len(b.caps))
 	for _, c := range b.caps {
-		avail := b.isEnabled(c.providerID)
-		if c.spec.Effect == "privileged" && b.allowPrivExec != nil && !b.allowPrivExec() {
-			avail = false
+		consumers := make([]string, 0, len(c.consumers))
+		for k := range c.consumers {
+			consumers = append(consumers, k)
+		}
+		sort.Strings(consumers)
+		lastAt := ""
+		if !c.lastCalledAt.IsZero() {
+			lastAt = c.lastCalledAt.UTC().Format(time.RFC3339)
 		}
 		out = append(out, CapabilityStatus{
 			CapabilitySpec: c.spec,
 			ProviderID:     c.providerID,
-			Available:      avail,
+			Available:      b.entryAvailableLocked(c),
+			CallCount:      c.callCount,
+			LastCalledAt:   lastAt,
+			LastCaller:     c.lastCaller,
+			Consumers:      consumers,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+type SlotTopologyItem struct {
+	module.SlotSpec
+	OwnerID        string               `json:"owner_id"`
+	OwnerAvailable bool                 `json:"owner_available"`
+	Contributions  []RegisteredSlotItem `json:"contributions"`
+}
+
+func (b *Broker) ListSlotTopology() []SlotTopologyItem {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	seen := map[string]bool{}
+	out := make([]SlotTopologyItem, 0, len(b.slots))
+	for id, reg := range b.slots {
+		seen[id] = true
+		items := b.activeSlotItemsLocked(id)
+		out = append(out, SlotTopologyItem{
+			SlotSpec:       reg.Spec,
+			OwnerID:        reg.OwnerID,
+			OwnerAvailable: b.isEnabled(reg.OwnerID),
+			Contributions:  items,
+		})
+	}
+	for target := range b.slotItems {
+		if seen[target] {
+			continue
+		}
+		out = append(out, SlotTopologyItem{
+			SlotSpec:       module.SlotSpec{ID: target, Title: target, Kind: "action"},
+			OwnerID:        "shell",
+			OwnerAvailable: true,
+			Contributions:  b.activeSlotItemsLocked(target),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (b *Broker) activeSlotItemsLocked(target string) []RegisteredSlotItem {
+	raw := b.slotItems[target]
+	out := make([]RegisteredSlotItem, 0, len(raw))
+	for _, it := range raw {
+		if b.isEnabled(it.ContributorID) {
+			out = append(out, it)
+		}
+	}
 	return out
 }
 
@@ -232,14 +502,8 @@ func (b *Broker) ListSlots() map[string][]RegisteredSlotItem {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make(map[string][]RegisteredSlotItem, len(b.slotItems))
-	for target, items := range b.slotItems {
-		filtered := make([]RegisteredSlotItem, 0, len(items))
-		for _, it := range items {
-			if b.isEnabled(it.ContributorID) {
-				filtered = append(filtered, it)
-			}
-		}
-		out[target] = filtered
+	for target := range b.slotItems {
+		out[target] = b.activeSlotItemsLocked(target)
 	}
 	return out
 }
@@ -250,32 +514,75 @@ func (b *Broker) Mount(r chi.Router) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"capabilities": b.ListCapabilities()})
 	})
 	r.Get("/broker/v1/slots", func(w http.ResponseWriter, _ *http.Request) {
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"slots": b.ListSlots()})
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"slots":       b.ListSlots(),
+			"definitions": b.ListSlotTopology(),
+		})
+	})
+	r.Get("/broker/v1/topology", func(w http.ResponseWriter, _ *http.Request) {
+		caps := b.ListCapabilities()
+		slots := b.ListSlotTopology()
+		var totalCalls int64
+		availCount := 0
+		for _, c := range caps {
+			totalCalls += c.CallCount
+			if c.Available {
+				availCount++
+			}
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"capabilities": caps,
+			"slots":        slots,
+			"stats": map[string]any{
+				"total_capabilities":     len(caps),
+				"available_capabilities": availCount,
+				"total_slots":            len(slots),
+				"total_calls":            totalCalls,
+			},
+		})
 	})
 	r.Post("/broker/v1/call", b.handleHTTPBrokerCall)
+}
+
+// WriteBrokerError maps Broker sentinel errors to standard HTTP status codes.
+func WriteBrokerError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, ErrCapabilityUnavailable):
+		code = http.StatusServiceUnavailable
+	case errors.Is(err, ErrCapabilityDenied):
+		code = http.StatusForbidden
+	case errors.Is(err, ErrCapabilityCycle):
+		code = http.StatusConflict
+	case errors.Is(err, ErrCapabilityTimeout):
+		code = http.StatusGatewayTimeout
+	}
+	httpx.WriteErr(w, code, err)
 }
 
 func (b *Broker) handleHTTPBrokerCall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Capability string          `json:"capability"`
 		CallerID   string          `json:"caller_id,omitempty"`
-		CallerKind string          `json:"caller_kind,omitempty"`
-		Grants     []string        `json:"grants,omitempty"`
 		Input      json.RawMessage `json:"input"`
 		TimeoutMs  int             `json:"timeout_ms,omitempty"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&body); err != nil {
+	const maxBrokerHTTPBody = 14 << 20
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBrokerHTTPBody)).Decode(&body); err != nil {
 		httpx.WriteErr(w, http.StatusBadRequest, errors.New("invalid broker request payload"))
 		return
 	}
-	caller := Caller{
-		ID:       body.CallerID,
-		Kind:     body.CallerKind,
-		Grants:   body.Grants,
-		Internal: body.CallerKind == "" || body.CallerKind == module.KindBuiltin || body.CallerKind == module.KindSystem,
+	callerID := body.CallerID
+	if callerID == "" {
+		callerID = "shell"
 	}
-	if caller.ID == "" {
-		caller.ID = "shell"
+	// Authenticated panel UI calls execute as trusted builtin/shell callers; sandboxed plugins &
+	// connectors use their dedicated /api/{plugin,connector}-host/v1/{id}/capabilities/call endpoint
+	// where caller identity and grants are loaded from the database rather than request JSON.
+	caller := Caller{
+		ID:       callerID,
+		Kind:     module.KindBuiltin,
+		Internal: true,
 	}
 
 	timeout := DefaultTimeout
@@ -290,18 +597,7 @@ func (b *Broker) handleHTTPBrokerCall(w http.ResponseWriter, r *http.Request) {
 
 	res, err := b.Call(ctx, caller, body.Capability, body.Input)
 	if err != nil {
-		code := http.StatusInternalServerError
-		switch {
-		case errors.Is(err, ErrCapabilityUnavailable):
-			code = http.StatusServiceUnavailable
-		case errors.Is(err, ErrCapabilityDenied):
-			code = http.StatusForbidden
-		case errors.Is(err, ErrCapabilityCycle):
-			code = http.StatusConflict
-		case errors.Is(err, ErrCapabilityTimeout):
-			code = http.StatusGatewayTimeout
-		}
-		httpx.WriteErr(w, code, err)
+		WriteBrokerError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})

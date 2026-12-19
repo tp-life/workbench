@@ -17,7 +17,9 @@ import (
 	"github.com/tp-life/dashbord/pkg/workbench/crypto"
 	"github.com/tp-life/dashbord/pkg/workbench/datadir"
 	"github.com/tp-life/dashbord/pkg/workbench/events"
+	"github.com/tp-life/dashbord/pkg/workbench/extensions"
 	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/dashbord/pkg/workbench/moduledata"
 	"github.com/tp-life/dashbord/pkg/workbench/store"
 	"github.com/tp-life/dashbord/pkg/workbench/workspace"
 )
@@ -151,12 +153,14 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-func (a *App) Brand() *ResolvedBrand  { return a.brand }
-func (a *App) DB() *sql.DB            { return a.store.DB() }
-func (a *App) Store() *store.Store    { return a.store }
-func (a *App) Cipher() *crypto.Cipher { return a.cipher }
-func (a *App) Events() *events.Bus    { return a.bus }
-func (a *App) Broker() *broker.Broker { return a.broker }
+func (a *App) Brand() *ResolvedBrand        { return a.brand }
+func (a *App) DB() *sql.DB                  { return a.store.DB() }
+func (a *App) Store() *store.Store          { return a.store }
+func (a *App) Cipher() *crypto.Cipher       { return a.cipher }
+func (a *App) Events() *events.Bus          { return a.bus }
+func (a *App) Broker() *broker.Broker       { return a.broker }
+func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
+func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }
 
 // Register attaches one or more feature modules, immediately applying any module-scoped SQLite
 // migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.

@@ -110,4 +110,14 @@ func TestModuleRecordsSyncNoReEmitAndFieldMerge(t *testing.T) {
 	if got.Secrets["token"] != "sec-123" {
 		t.Fatalf("expected local secret preserved when includeCredentials=false, got %#v", got.Secrets)
 	}
+
+	// Verify full-text search & collection quota statistics.
+	hits, err := st.QueryModuleRecords("cover-studio", "projects", RecordQuery{Search: "Local"})
+	if err != nil || len(hits) != 1 || hits[0].RecordID != "p1" {
+		t.Fatalf("expected search hit for 'Local', got %+v (err=%v)", hits, err)
+	}
+	stats, err := st.ListModuleCollectionStats("cover-studio")
+	if err != nil || len(stats) != 1 || stats[0].RecordCount != 1 || stats[0].SyncedBytes <= 0 {
+		t.Fatalf("unexpected collection stats: %+v (err=%v)", stats, err)
+	}
 }
