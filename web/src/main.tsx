@@ -13,7 +13,7 @@ import {
   Trash2,
   Waves,
 } from 'lucide-react'
-import { createWorkbenchApp } from '@workbench/shell'
+import { createWorkbenchApp, SlotActionBar } from '@workbench/shell'
 import { Card, EmptyState, Pill } from '@workbench/ui'
 import type { WorkbenchModuleContext, WorkbenchModuleUI } from '@workbench/sdk'
 
@@ -46,7 +46,6 @@ function BookmarksPage({ ctx, activeTab }: { ctx: WorkbenchModuleContext; active
   const [url, setUrl] = useState('')
   const [note, setNote] = useState('')
   const [tag, setTag] = useState('architecture')
-  const [, setSlotVersion] = useState(0)
 
   const load = useCallback(async () => {
     const qs = activeTab === 'starred' ? '?starred=1' : ''
@@ -57,10 +56,6 @@ function BookmarksPage({ ctx, activeTab }: { ctx: WorkbenchModuleContext; active
   useEffect(() => {
     void load()
   }, [load])
-
-  useEffect(() => {
-    return ctx.slots.subscribe(() => setSlotVersion((v) => v + 1))
-  }, [ctx.slots])
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -127,9 +122,6 @@ function BookmarksPage({ ctx, activeTab }: { ctx: WorkbenchModuleContext; active
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {items.map((item) => {
-            // Query actions dynamically injected by OTHER enabled modules into `bookmarks.item.actions`
-            const injectedActions = ctx.slots.getActions<BookmarkItem>('bookmarks.item.actions', item)
-
             return (
               <div key={item.id} className="ui-card" style={{ padding: '14px 18px' }}>
                 <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
@@ -164,19 +156,8 @@ function BookmarksPage({ ctx, activeTab }: { ctx: WorkbenchModuleContext; active
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
-                    {/* Render cross-module slot actions (automatically disappears if Pomodoro module is disabled!) */}
-                    {injectedActions.map((act) => (
-                      <button
-                        key={act.id}
-                        type="button"
-                        className="ui-btn"
-                        style={{ height: 30, fontSize: 12 }}
-                        onClick={() => void act.run(item, ctx)}
-                      >
-                        <Timer size={13} />
-                        <span>{act.label}</span>
-                      </button>
-                    ))}
+                    {/* Render cross-module slot actions via kernel SlotActionBar (returns null if Pomodoro is disabled!) */}
+                    <SlotActionBar slot="bookmarks.item.actions" payload={item} ctx={ctx} compact />
 
                     <button
                       type="button"
@@ -296,6 +277,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
   const [minutes, setMinutes] = useState(25)
   const [secondsLeft, setSecondsLeft] = useState(25 * 60)
   const [running, setRunning] = useState(false)
+  const [searchQ, setSearchQ] = useState('')
   const [sessions, setSessions] = useState<{ record_id: string; body: FocusSessionBody; updated_at: string }[]>([])
 
   useEffect(() => {
@@ -306,14 +288,19 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
     }
   }, [])
 
-  const loadSessions = useCallback(async () => {
-    const list = await ctx.collection<FocusSessionBody>('sessions').list()
-    setSessions(list)
-  }, [ctx])
+  const loadSessions = useCallback(
+    async (qText = searchQ) => {
+      const list = await ctx.collection<FocusSessionBody>('sessions').list({
+        q: qText.trim() || undefined,
+      })
+      setSessions(list)
+    },
+    [ctx, searchQ],
+  )
 
   useEffect(() => {
-    void loadSessions()
-  }, [loadSessions])
+    void loadSessions(searchQ)
+  }, [loadSessions, searchQ])
 
   useEffect(() => {
     if (!running) return
@@ -340,7 +327,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
     await ctx.collection<FocusSessionBody>('sessions').put(
       recId,
       { topic, minutes, note },
-      { idxStr1: 'completed', idxNum1: minutes },
+      { idxStr1: 'completed', idxNum1: minutes, searchText: `${topic} ${note}`.trim() },
     )
     ctx.media.playSfx('done')
 
@@ -356,7 +343,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
       ctx.ui.toast({ tone: 'ok', message: '已保存至 Tier 2 HLC 同步集合 (module_records)' })
     }
     setNote('')
-    await loadSessions()
+    await loadSessions(searchQ)
   }
 
   return (
@@ -529,10 +516,19 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
       <div style={{ gridColumn: 'span 5' }}>
         <Card
           title="近期专注流水 (Tier 2 HLC 集合)"
-          subtitle="无需编写 SQL 建表，自动存储在宿主 module_records 并具备字段级 HLC 同步能力"
+          subtitle="无需编写 SQL 建表，自动存储在宿主 module_records 并具备 FTS5 全文检索与字段级 HLC 同步能力"
         >
+          <input
+            className="ui-input"
+            style={{ marginBottom: 10 }}
+            placeholder="全文检索专注主题或复盘笔记 (FTS5)…"
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+          />
           {sessions.length === 0 ? (
-            <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>暂无专注归档记录。</div>
+            <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
+              {searchQ.trim() ? '未匹配到相关专注记录。' : '暂无专注归档记录。'}
+            </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {sessions.map((s) => (
