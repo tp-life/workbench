@@ -118,12 +118,15 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(s.hostAndOriginGuard)
 
-	// Unauthenticated bootstrap endpoints: /api/health, /api/brand, /api/auth/status, /api/auth/login
+	// Unauthenticated bootstrap endpoints: /api/health, /api/brand, /api/auth/status, /api/auth/login, /sdk/dashbord-embed-sdk.js
 	r.Get("/api/health", s.handleHealth)
 	r.Get("/api/brand", s.handleBrand)
 	r.Get("/api/auth/status", s.handleAuthStatus)
 	r.Post("/api/auth/login", s.handleAuthLogin)
 	r.Post("/api/auth/logout", s.handleAuthLogout)
+	r.Get(embedSDKPath, serveEmbedSDK)
+	r.Head(embedSDKPath, serveEmbedSDK)
+	r.Options(embedSDKPath, serveEmbedSDK)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(s.authMiddleware)
@@ -456,9 +459,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		NewPassword    *string                   `json:"new_password,omitempty"`
-		ModuleID       string                    `json:"module_id,omitempty"`
-		ModuleSettings map[string]any            `json:"values,omitempty"`
+		NewPassword    *string        `json:"new_password,omitempty"`
+		ModuleID       string         `json:"module_id,omitempty"`
+		ModuleSettings map[string]any `json:"values,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&body); err != nil {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
