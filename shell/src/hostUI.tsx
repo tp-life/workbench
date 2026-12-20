@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { X } from 'lucide-react'
 import { Dialog, Drawer, Pill } from '@workbench/ui'
-import type { CleanupFn, ConfirmOptions, HostUIApi } from '@workbench/sdk'
+import type { CleanupFn, ConfirmOptions, HostUIApi, RouteTarget, ToastOptions } from '@workbench/sdk'
 
 const HostUICtx = createContext<HostUIApi | null>(null)
 
@@ -23,16 +24,25 @@ interface ActiveDrawer {
   render: (props: { close: () => void }) => ReactNode
 }
 
-interface ToastItem {
+interface ToastItem extends ToastOptions {
   id: string
   tone: 'ok' | 'info' | 'warn' | 'error'
-  message: string
 }
 
-export function HostUIProvider({ children }: { children: ReactNode }) {
+export function HostUIProvider({
+  children,
+  onNavigate,
+}: {
+  children: ReactNode
+  onNavigate?: (target: RouteTarget) => void
+}) {
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null)
   const [drawerState, setDrawerState] = useState<ActiveDrawer | null>(null)
   const [toasts, setToasts] = useState<ToastItem[]>([])
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }, [])
 
   const confirm = useCallback((opts: ConfirmOptions) => {
     return new Promise<{ confirmed: boolean; extraChecked: boolean }>((resolve) => {
@@ -55,14 +65,24 @@ export function HostUIProvider({ children }: { children: ReactNode }) {
     [],
   )
 
-  const toast = useCallback((opts: { tone?: 'ok' | 'info' | 'warn' | 'error'; message: string }) => {
-    const id = Math.random().toString(36).slice(2)
-    const item: ToastItem = { id, tone: opts.tone || 'info', message: opts.message }
-    setToasts((prev) => [...prev.slice(-4), item])
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id))
-    }, 3200)
-  }, [])
+  const toast = useCallback(
+    (opts: ToastOptions) => {
+      const id = Math.random().toString(36).slice(2)
+      const item: ToastItem = {
+        ...opts,
+        id,
+        tone: opts.tone || 'info',
+      }
+      setToasts((prev) => [...prev.slice(-4), item])
+      const dur = opts.durationMs ?? (opts.actionLabel || opts.buttons?.length ? 8000 : 3500)
+      if (dur > 0) {
+        window.setTimeout(() => {
+          setToasts((prev) => prev.filter((t) => t.id !== id))
+        }, dur)
+      }
+    },
+    [],
+  )
 
   const api = useMemo<HostUIApi>(() => ({ confirm, openDrawer, toast }), [confirm, openDrawer, toast])
 
@@ -98,56 +118,30 @@ export function HostUIProvider({ children }: { children: ReactNode }) {
             </>
           }
         >
-          <div style={{ fontSize: 13.5, color: 'var(--color-ink)', lineHeight: 1.6 }}>
-            {confirmState.opts.description}
-          </div>
+          <div className="text-[13.5px] leading-relaxed text-ink">{confirmState.opts.description}</div>
           {confirmState.opts.impacts && confirmState.opts.impacts.length > 0 && (
-            <ul
-              style={{
-                margin: '12px 0 0',
-                padding: '10px 14px 10px 28px',
-                borderRadius: 'var(--radius-md)',
-                background: 'var(--color-surface)',
-                border: '1px solid var(--color-hairline)',
-                fontSize: 12.5,
-                color: 'var(--color-muted)',
-              }}
-            >
+            <ul className="mt-3 list-disc rounded-lg border border-hairline bg-surface py-2.5 pl-7 pr-3.5 text-[12.5px] text-muted">
               {confirmState.opts.impacts.map((imp, idx) => (
-                <li key={idx} style={{ marginBottom: 4 }}>
+                <li key={idx} className="mb-1 last:mb-0">
                   {imp}
                 </li>
               ))}
             </ul>
           )}
           {confirmState.opts.extraCheck && (
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: 8,
-                marginTop: 14,
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-md)',
-                background: 'var(--color-surface)',
-                cursor: 'pointer',
-                fontSize: 13,
-              }}
-            >
+            <label className="mt-3.5 flex cursor-pointer items-start gap-2 rounded-lg bg-surface p-2.5 text-[13px]">
               <input
                 type="checkbox"
                 checked={confirmState.extraChecked}
                 onChange={(e) =>
                   setConfirmState((prev) => (prev ? { ...prev, extraChecked: e.target.checked } : null))
                 }
-                style={{ marginTop: 3 }}
+                className="mt-0.5"
               />
               <span>
-                <span style={{ fontWeight: 500 }}>{confirmState.opts.extraCheck.label}</span>
+                <span className="font-medium text-ink">{confirmState.opts.extraCheck.label}</span>
                 {confirmState.opts.extraCheck.riskHint && (
-                  <span style={{ display: 'block', fontSize: 12, color: 'var(--color-tone-warn)', marginTop: 2 }}>
-                    {confirmState.opts.extraCheck.riskHint}
-                  </span>
+                  <span className="mt-0.5 block text-[12px] text-tone-warn">{confirmState.opts.extraCheck.riskHint}</span>
                 )}
               </span>
             </label>
@@ -169,36 +163,65 @@ export function HostUIProvider({ children }: { children: ReactNode }) {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          style={{
-            position: 'fixed',
-            right: 20,
-            top: 68,
-            zIndex: 70,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-          }}
+          className="fixed right-4 top-16 z-[75] flex max-w-[min(420px,calc(100vw-32px))] flex-col gap-2"
         >
           {toasts.map((t) => (
             <div
               key={t.id}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                padding: '10px 14px',
-                borderRadius: 'var(--radius-lg)',
-                background: 'var(--color-elevated)',
-                border: '1px solid var(--color-hairline-strong)',
-                boxShadow: 'var(--shadow-md)',
-                fontSize: 13,
-              }}
+              className="ui-toast flex flex-col gap-2 rounded-xl border border-hairline-strong bg-canvas px-3.5 py-2.5 text-[13px] shadow-xl"
             >
-              <Pill
-                tone={t.tone}
-                label={t.tone === 'ok' ? '成功' : t.tone === 'warn' ? '提示' : t.tone === 'error' ? '错误' : '消息'}
-              />
-              <span>{t.message}</span>
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <div className="mt-0.5 shrink-0">
+                    <Pill
+                      tone={t.tone}
+                      label={t.tone === 'ok' ? '成功' : t.tone === 'warn' ? '提醒' : t.tone === 'error' ? '错误' : '消息'}
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium leading-snug text-ink">{t.message}</div>
+                    {t.detail && <div className="mt-0.5 text-[12px] text-muted">{t.detail}</div>}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭通知"
+                  onClick={() => dismissToast(t.id)}
+                  className="ui-icon-btn -mr-1 -mt-0.5 h-6 w-6 shrink-0 text-muted hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              {(t.actionLabel || t.link || (t.buttons && t.buttons.length > 0)) && (
+                <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-hairline-soft pt-2">
+                  {(t.actionLabel || t.link) && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary h-7 px-2.5 text-[12px]"
+                      onClick={() => {
+                        dismissToast(t.id)
+                        if (t.onAction) t.onAction()
+                        else if (t.link && onNavigate) onNavigate(t.link)
+                      }}
+                    >
+                      {t.actionLabel || '查看'}
+                    </button>
+                  )}
+                  {t.buttons?.map((b, bi) => (
+                    <button
+                      key={bi}
+                      type="button"
+                      className="ui-btn h-7 px-2 text-[12px]"
+                      onClick={() => {
+                        dismissToast(t.id)
+                        b.onClick()
+                      }}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           ))}
         </div>

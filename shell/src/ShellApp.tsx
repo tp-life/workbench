@@ -6,6 +6,7 @@ import {
   Bell,
   Bookmark,
   Boxes,
+  CalendarDays,
   Columns2,
   Command,
   Compass,
@@ -34,8 +35,10 @@ import type {
   BrokerTopologySnapshot,
   CleanupFn,
   CollectionClient,
+  LiveEventClient,
   RouteTarget,
   Tone,
+  WorkbenchLiveEvent,
   WorkbenchModuleContext,
   WorkbenchModuleUI,
 } from '@workbench/sdk'
@@ -96,17 +99,47 @@ interface ModuleSummary {
 
 interface ActivityItem {
   id: number
-  event_type: string
+  type?: string
+  event_type?: string
   source: string
   severity: string
   summary: string
   detail?: string
+  link?: string
+  link_json?: string
   created_at: string
+  read?: boolean
   read_at?: string
+}
+
+function parseRouteHash(): RouteTarget {
+  const raw = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#\/?/, '').trim()
+  if (!raw) return { module: 'workspace' }
+  const [pathPart, queryPart] = raw.split('?')
+  const segs = pathPart.split('/').filter(Boolean)
+  const module = decodeURIComponent(segs[0] || 'workspace')
+  const tab = segs[1] ? decodeURIComponent(segs[1]) : undefined
+  let ref = segs[2] ? decodeURIComponent(segs.slice(2).join('/')) : undefined
+  if (queryPart) {
+    const qs = new URLSearchParams(queryPart)
+    if (qs.get('ref')) ref = qs.get('ref') || undefined
+  }
+  return { module, tab, ref }
+}
+
+function formatRouteHash(target: RouteTarget): string {
+  if (!target.module || target.module === 'workspace') return '#workspace'
+  let h = `#${encodeURIComponent(target.module)}`
+  if (target.tab) h += `/${encodeURIComponent(target.tab)}`
+  if (target.ref) h += `?ref=${encodeURIComponent(target.ref)}`
+  return h
 }
 
 function renderIcon(name?: string, size = 18) {
   switch ((name || '').toLowerCase()) {
+    case 'calendar':
+    case 'schedule':
+      return <CalendarDays size={size} />
     case 'bookmark':
     case 'bookmarks':
       return <Bookmark size={size} />
@@ -281,6 +314,19 @@ function ShellInner({
     return brokerRef.current?.subscribe(() => setBrokerTick((t) => t + 1))
   }, [])
 
+  const liveSubsRef = useRef<Set<(ev: WorkbenchLiveEvent) => void>>(new Set())
+  const eventsClient = useMemo<LiveEventClient>(
+    () => ({
+      subscribe: (cb) => {
+        liveSubsRef.current.add(cb)
+        return () => {
+          liveSubsRef.current.delete(cb)
+        }
+      },
+    }),
+    [],
+  )
+
   const makeContext = useCallback(
     (moduleId: string): WorkbenchModuleContext => ({
       moduleId,
@@ -288,6 +334,7 @@ function ShellInner({
       theme,
       ui,
       media,
+      events: eventsClient,
       capabilities: brokerRef.current!.clientFor(moduleId),
       slots: brokerRef.current!.slotsFor(moduleId),
       blobs: createBlobClient(moduleId),
@@ -295,7 +342,7 @@ function ShellInner({
       collection: <T = Record<string, any>,>(name: string) => createCollectionClient<T>(moduleId, name),
       apiFetch: <T = any,>(path: string, init?: RequestInit) => jsonFetch<T>(path, init),
     }),
-    [brand, media, onNavigate, theme, ui],
+    [brand, eventsClient, media, onNavigate, theme, ui],
   )
 
   const refreshWorkspace = useCallback(async () => {
@@ -322,19 +369,37 @@ function ShellInner({
     void refreshWorkspace()
   }, [refreshWorkspace])
 
-  // Connect live SSE bus
+  // Connect live SSE bus and fan out all domain events to active modules
   useEffect(() => {
     if (typeof EventSource === 'undefined') return
     const es = new EventSource('/api/events/stream')
     es.onopen = () => setSseConnected(true)
     es.onerror = () => setSseConnected(false)
-    const onReload = () => {
-      void refreshWorkspace()
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data) as WorkbenchLiveEvent
+        if (ev.type === 'hello') {
+          setSseConnected(true)
+          return
+        }
+        liveSubsRef.current.forEach((cb) => {
+          try {
+            cb(ev)
+          } catch {
+            // isolate subscriber errors
+          }
+        })
+        if (
+          ev.type?.endsWith('.changed') ||
+          ev.type === 'schedule.reminder' ||
+          ev.type === 'activity.created'
+        ) {
+          void refreshWorkspace()
+        }
+      } catch {
+        // ignore malformed frames
+      }
     }
-    es.addEventListener('hello', () => setSseConnected(true))
-    es.addEventListener('features.changed', onReload)
-    es.addEventListener('module_data.changed', onReload)
-    es.addEventListener('bookmarks.changed', onReload)
     return () => {
       es.close()
       setSseConnected(false)
@@ -373,7 +438,7 @@ function ShellInner({
     }
   }, [])
 
-  // Keyboard shortcut Cmd/Ctrl + K for Command Palette
+  // Keyboard shortcut Cmd/Ctrl + K for Command Palette & module-initiated shell drawer/settings triggers
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
@@ -381,8 +446,16 @@ function ShellInner({
         setCmdOpen((v) => !v)
       }
     }
+    const onOpenActivity = () => setActivityOpen(true)
+    const onOpenSettings = () => setSettingsOpen(true)
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('workbench:open-activity', onOpenActivity)
+    window.addEventListener('workbench:open-settings', onOpenSettings)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('workbench:open-activity', onOpenActivity)
+      window.removeEventListener('workbench:open-settings', onOpenSettings)
+    }
   }, [])
 
   const uiModuleMap = useMemo(() => {
@@ -514,11 +587,12 @@ function ShellInner({
     return cmds.filter((c) => c.title.toLowerCase().includes(q) || (c.sub || '').toLowerCase().includes(q))
   }, [cmdQuery, makeContext, onChangeThemeMode, onNavigate, theme, visibleRailModules])
 
+  const isFullBleed = route.module !== 'workspace' && Boolean(activeModuleUI?.fullBleed)
   const showSecondaryNav =
-    !navCollapsed && Boolean(activeModuleUI?.navItems && activeModuleUI.navItems.length > 0)
+    !isFullBleed && !navCollapsed && Boolean(activeModuleUI?.navItems && activeModuleUI.navItems.length > 0)
 
   return (
-    <div style={{ display: 'flex', minHeight: '100vh', background: 'var(--color-canvas)' }}>
+    <div style={{ display: 'flex', height: '100vh', overflow: 'hidden', background: 'var(--color-canvas)' }}>
       {/* 56px Primary Navigation Rail */}
       <aside
         aria-label="主导航栏"
@@ -664,7 +738,7 @@ function ShellInner({
       )}
 
       {/* Main Content Shell */}
-      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+      <div style={{ flex: 1, minWidth: 0, height: '100vh', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         {/* 56px Topbar */}
         <header
           style={{
@@ -682,7 +756,7 @@ function ShellInner({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            {activeModuleUI?.navItems && activeModuleUI.navItems.length > 0 && (
+            {!isFullBleed && activeModuleUI?.navItems && activeModuleUI.navItems.length > 0 && (
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost"
@@ -765,7 +839,20 @@ function ShellInner({
         </header>
 
         {/* Page Body */}
-        <main style={{ padding: '24px', maxWidth: 1360, width: '100%', margin: '0 auto', flex: 1 }}>
+        <main
+          style={
+            isFullBleed
+              ? { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }
+              : { flex: 1, minHeight: 0, overflowY: 'auto' }
+          }
+        >
+          <div
+            style={
+              isFullBleed
+                ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }
+                : { padding: '24px', maxWidth: 1360, width: '100%', margin: '0 auto' }
+            }
+          >
           {route.module === 'workspace' ? (
             <div>
               <div style={{ marginBottom: 20, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
@@ -1007,7 +1094,9 @@ function ShellInner({
             <activeModuleUI.Page
               ctx={makeContext(activeModuleUI.id)}
               activeTab={activeTab}
+              activeRef={route.ref}
               onSelectTab={(tab) => onNavigate({ module: activeModuleUI.id, tab })}
+              onClearRef={() => onNavigate({ module: activeModuleUI.id, tab: activeTab })}
             />
           ) : (
             <EmptyState
@@ -1020,6 +1109,7 @@ function ShellInner({
               }
             />
           )}
+          </div>
         </main>
       </div>
 
@@ -1100,6 +1190,29 @@ function ShellInner({
                 </div>
                 <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.summary}</div>
                 {a.detail && <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 3 }}>{a.detail}</div>}
+                {(a.link_json || a.link) && (() => {
+                  try {
+                    const target = JSON.parse((a.link_json || a.link)!) as RouteTarget
+                    if (!target?.module) return null
+                    return (
+                      <div style={{ marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="ui-btn"
+                          style={{ height: 26, fontSize: 12 }}
+                          onClick={() => {
+                            setActivityOpen(false)
+                            onNavigate(target)
+                          }}
+                        >
+                          查看详情
+                        </button>
+                      </div>
+                    )
+                  } catch {
+                    return null
+                  }
+                })()}
               </div>
             ))}
           </div>
@@ -1168,7 +1281,7 @@ function ShellInner({
             </div>
           </section>
 
-          {/* Section 3: Module Toggles & Schema-Driven Module Settings */}
+          {/* Section 3: Module Toggles & Schema-Driven / Custom Module Settings */}
           <section style={{ borderTop: '1px solid var(--color-hairline)', paddingTop: 16 }}>
             <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>3. 已接入功能模块与能力管理</div>
             {manifests.length === 0 ? (
@@ -1177,6 +1290,7 @@ function ShellInner({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {manifests.map((man) => {
                   const vals = moduleSettings[man.id] || {}
+                  const CustomSettings = uiModuleMap.get(man.id)?.SettingsPane
                   return (
                     <div
                       key={man.id}
@@ -1214,6 +1328,12 @@ function ShellInner({
                           onChange={(next) => void toggleModuleEnabled(man.id, next)}
                         />
                       </div>
+
+                      {man.enabled && CustomSettings && (
+                        <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px dashed var(--color-hairline)' }}>
+                          <CustomSettings ctx={makeContext(man.id)} />
+                        </div>
+                      )}
 
                       {man.enabled && man.settings_schema && man.settings_schema.length > 0 && (
                         <div
@@ -1387,7 +1507,25 @@ export function WorkbenchRoot({
   }>({ loaded: false, authenticated: false, hasPassword: false, setupNeeded: false })
   const [loginInput, setLoginInput] = useState('')
   const [loginError, setLoginError] = useState('')
-  const [route, setRoute] = useState<RouteTarget>({ module: 'workspace' })
+  const [route, setRouteState] = useState<RouteTarget>(() => parseRouteHash())
+  const handleNavigate = useCallback((next: RouteTarget) => {
+    setRouteState(next)
+    if (typeof window !== 'undefined') {
+      const nextHash = formatRouteHash(next)
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', nextHash)
+      }
+    }
+  }, [])
+  useEffect(() => {
+    const onHash = () => setRouteState(parseRouteHash())
+    window.addEventListener('hashchange', onHash)
+    window.addEventListener('popstate', onHash)
+    return () => {
+      window.removeEventListener('hashchange', onHash)
+      window.removeEventListener('popstate', onHash)
+    }
+  }, [])
   const [themeMode, setThemeMode] = useState<'system' | 'light' | 'dark'>('system')
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light')
 
@@ -1519,8 +1657,8 @@ export function WorkbenchRoot({
   }
 
   return (
-    <HostUIProvider>
-      <MediaProvider storagePrefix={brand.storage_prefix} onNavigate={setRoute}>
+    <HostUIProvider onNavigate={handleNavigate}>
+      <MediaProvider storagePrefix={brand.storage_prefix} onNavigate={handleNavigate}>
         <ShellInner
           brand={brand}
           modules={modules}
@@ -1530,7 +1668,7 @@ export function WorkbenchRoot({
           hasPassword={authState.hasPassword}
           onLoggedOut={() => setAuthState((s) => ({ ...s, authenticated: false }))}
           route={route}
-          onNavigate={setRoute}
+          onNavigate={handleNavigate}
         />
       </MediaProvider>
     </HostUIProvider>

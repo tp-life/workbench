@@ -1,7 +1,7 @@
 /**
  * @workbench/sdk — Unified TypeScript contracts for the Workbench Host Kernel:
  * - Manifest v2 (Capabilities, Typed Action & Shadow DOM Card Slots, Activation Events)
- * - Module Registration & Host Context (ctx.ui, ctx.media, ctx.capabilities, ctx.slots, ctx.collection, ctx.blobs)
+ * - Module Registration & Host Context (ctx.ui, ctx.media, ctx.events, ctx.capabilities, ctx.slots, ctx.collection, ctx.blobs)
  * - Live Capability & Slot Topology Snapshot Types
  * - Sandbox Iframe postMessage Bridge SDK (DashbordEmbed)
  */
@@ -31,6 +31,24 @@ export interface RouteTarget {
   module: string
   tab?: string
   ref?: string
+}
+
+// ---------------- Live SSE Event Stream Client ----------------
+
+export interface WorkbenchLiveEvent<TPayload = any> {
+  seq?: number
+  type: string
+  source?: string
+  summary?: string
+  detail?: string
+  severity?: string
+  link?: RouteTarget
+  payload?: TPayload
+  at?: string
+}
+
+export interface LiveEventClient {
+  subscribe(cb: (ev: WorkbenchLiveEvent) => void): CleanupFn
 }
 
 // ---------------- Global 3-Track Media Service ----------------
@@ -84,6 +102,22 @@ export interface ConfirmOptions {
   tone?: 'primary' | 'danger'
 }
 
+export interface ToastActionButton {
+  label: string
+  onClick: () => void
+}
+
+export interface ToastOptions {
+  tone?: 'ok' | 'info' | 'warn' | 'error'
+  message: string
+  detail?: string
+  durationMs?: number
+  link?: RouteTarget
+  actionLabel?: string
+  onAction?: () => void
+  buttons?: ToastActionButton[]
+}
+
 export interface HostUIApi {
   confirm(opts: ConfirmOptions): Promise<{ confirmed: boolean; extraChecked: boolean }>
   openDrawer(opts: {
@@ -92,7 +126,7 @@ export interface HostUIApi {
     width?: number
     render: (props: { close: () => void }) => ReactNode
   }): CleanupFn
-  toast(opts: { tone?: 'ok' | 'info' | 'warn' | 'error'; message: string }): void
+  toast(opts: ToastOptions): void
 }
 
 // ---------------- Bidirectional Capability & Slot Broker ----------------
@@ -244,6 +278,7 @@ export interface WorkbenchModuleContext {
   readonly theme: 'light' | 'dark'
   readonly ui: HostUIApi
   readonly media: MediaServiceApi
+  readonly events: LiveEventClient
   readonly capabilities: CapabilityBrokerClient
   readonly slots: SlotRegistryClient
   readonly blobs: BlobStoreClient
@@ -267,19 +302,30 @@ export interface CommandSpec {
   run: (ctx: WorkbenchModuleContext) => void
 }
 
+export interface WorkbenchPageProps {
+  ctx: WorkbenchModuleContext
+  activeTab: string
+  activeRef?: string
+  onSelectTab: (tab: string) => void
+  onClearRef?: () => void
+}
+
 export interface WorkbenchModuleUI {
   id: string
   title: string
   subtitle?: string
   icon?: string
   group?: string
+  /** When true, Page renders full-bleed inside the shell stage (e.g. using ModuleSidebarLayout with its own stateful secondary sidebar). */
+  fullBleed?: boolean
   /** Optional lazy activation triggers (defaults to onPage:<id>). */
   activationEvents?: string[]
   navItems?: NavItemSpec[]
   commands?: CommandSpec[]
-  /** Called once when the module is activated to register capabilities or cross-module slot actions. */
+  /** Called once when the module is activated to register capabilities, background reminder listeners, or cross-module slot actions. */
   setup?: (ctx: WorkbenchModuleContext) => CleanupFn | void
-  Page?: ComponentType<{ ctx: WorkbenchModuleContext; activeTab: string; onSelectTab: (tab: string) => void }>
+  Page?: ComponentType<WorkbenchPageProps>
+  SettingsPane?: ComponentType<{ ctx: WorkbenchModuleContext }>
   HomeWidgets?: Record<string, ComponentType<{ ctx: WorkbenchModuleContext; span: number }>>
 }
 

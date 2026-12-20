@@ -10,6 +10,7 @@ export { HostUIProvider, useHostUI } from './hostUI'
 export { WorkbenchBrokerRuntime } from './broker'
 export { SlotActionBar, SlotCardHost } from './SlotHost'
 export { CapabilityBusPanel } from './CapabilityBusPanel'
+export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]
