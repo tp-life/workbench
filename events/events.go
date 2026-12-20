@@ -180,7 +180,7 @@ func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 	}()
 
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	_, _ = fmt.Fprintf(w, "data: {\"type\":\"hello\"}\n\n")
 	flusher.Flush()
 
 	writeEv := func(ev Event) bool {
@@ -188,14 +188,8 @@ func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return true
 		}
-		if ev.Type != "" {
-			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, raw); err != nil {
-				return false
-			}
-		} else {
-			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, raw); err != nil {
-				return false
-			}
+		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, raw); err != nil {
+			return false
 		}
 		flusher.Flush()
 		return true
