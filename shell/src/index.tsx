@@ -11,6 +11,7 @@ export { WorkbenchBrokerRuntime } from './broker'
 export { SlotActionBar, SlotCardHost } from './SlotHost'
 export { CapabilityBusPanel } from './CapabilityBusPanel'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
+export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
 
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]

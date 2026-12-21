@@ -28,7 +28,7 @@ import {
   Sun,
   Timer,
 } from 'lucide-react'
-import { Card, Dialog, Drawer, EmptyState, Pill, StatGrid, Switch } from '@workbench/ui'
+import { Card, Dialog, Drawer, EmptyState, Pill, Segmented, StatGrid, Switch } from '@workbench/ui'
 import type {
   BlobStoreClient,
   BrandPayload,
@@ -48,6 +48,7 @@ import { HostUIProvider, useHostUI } from './hostUI'
 import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
+import { SyncSettingsPane } from './SyncSettingsPane'
 
 interface BackendSettingField {
   key: string
@@ -284,6 +285,8 @@ function ShellInner({
   const [cmdQuery, setCmdQuery] = useState('')
   const [activityOpen, setActivityOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<'general' | 'sync'>('general')
+  const [syncFocusRef, setSyncFocusRef] = useState<string | undefined>(undefined)
   const [newPassword, setNewPassword] = useState('')
   const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
   const [, setBrokerTick] = useState(0)
@@ -495,7 +498,7 @@ function ShellInner({
           }
         } else if (t === 'preferences.changed') {
           schedule('settings', refreshSettings, 250)
-        } else if (t === 'activity.created' || t === 'schedule.reminder') {
+        } else if (t === 'activity.created' || t === 'schedule.reminder' || t === 'sync.conflict' || t === 'sync.pending') {
           schedule('activity', refreshActivity, 250)
           if (routeModuleRef.current === 'workspace') {
             schedule('summary', refreshSummary, 350)
@@ -578,13 +581,30 @@ function ShellInner({
     return m
   }, [modules])
 
+  const hasSyncModule = useMemo(() => manifests.some((m) => m.id === 'sync' && m.enabled), [manifests])
+
+  const openSettings = useCallback((tab: 'general' | 'sync' = 'general', ref?: string) => {
+    setSettingsTab(tab)
+    setSyncFocusRef(ref)
+    setSettingsOpen(true)
+  }, [])
+
+  // Handle route navigation targeting settings (e.g. from activity feed links)
+  useEffect(() => {
+    if (route.module === 'settings') {
+      openSettings(route.tab === 'sync' ? 'sync' : 'general', route.ref)
+      onNavigate({ module: 'workspace' })
+    }
+  }, [route.module, route.tab, route.ref, openSettings, onNavigate])
+
   const visibleRailModules = useMemo(() => {
     const out: { id: string; title: string; icon?: string; ui?: WorkbenchModuleUI }[] = []
     const seen = new Set<string>()
     for (const man of manifests) {
       if (!man.enabled) continue
-      seen.add(man.id)
       const uiMod = uiModuleMap.get(man.id)
+      if (man.kind === 'system' && !uiMod) continue
+      seen.add(man.id)
       out.push({
         id: man.id,
         title: uiMod?.title || man.title,
@@ -701,7 +721,10 @@ function ShellInner({
   const allCommands = useMemo(() => {
     const cmds: { id: string; title: string; sub?: string; run: () => void }[] = [
       { id: 'go:home', title: '前往：工作台首页', sub: '导航', run: () => onNavigate({ module: 'workspace' }) },
-      { id: 'open:settings', title: '打开：统一设置与模块开关', sub: '宿主设置', run: () => setSettingsOpen(true) },
+      { id: 'open:settings', title: '打开：统一设置与模块开关', sub: '宿主设置', run: () => openSettings('general') },
+      ...(hasSyncModule
+        ? [{ id: 'open:sync', title: '打开：多端同步与备份设置', sub: '宿主设置', run: () => openSettings('sync') }]
+        : []),
       {
         id: 'theme:toggle',
         title: `切换外观主题（当前：${theme === 'dark' ? '深色' : '浅色'}）`,
@@ -743,7 +766,7 @@ function ShellInner({
     const q = cmdQuery.trim().toLowerCase()
     if (!q) return cmds
     return cmds.filter((c) => c.title.toLowerCase().includes(q) || (c.sub || '').toLowerCase().includes(q))
-  }, [cmdQuery, cmdTick, isModuleEnabled, makeContext, onChangeThemeMode, onNavigate, theme, uiModuleMap, visibleRailModules])
+  }, [cmdQuery, cmdTick, hasSyncModule, isModuleEnabled, makeContext, onChangeThemeMode, onNavigate, openSettings, theme, uiModuleMap, visibleRailModules])
 
   const isFullBleed = route.module !== 'workspace' && Boolean(activeModuleUI?.fullBleed)
   const showSecondaryNav =
@@ -1604,11 +1627,34 @@ function ShellInner({
       <Dialog
         open={settingsOpen}
         title={`${brand.app_name} · 统一设置中心`}
-        subtitle="宿主外观、安全访问口令、模块热插拔开关与能力总线实时拓扑"
+        subtitle="宿主外观、安全访问口令、模块热插拔开关、多端同步与能力总线拓扑"
         onClose={() => setSettingsOpen(false)}
-        maxWidth={700}
+        maxWidth={settingsTab === 'sync' ? 840 : 700}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          {hasSyncModule && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Segmented<'general' | 'sync'>
+                value={settingsTab}
+                onChange={setSettingsTab}
+                options={[
+                  { value: 'general', label: '通用与模块' },
+                  { value: 'sync', label: '同步与备份' },
+                ]}
+              />
+            </div>
+          )}
+
+          {settingsTab === 'sync' && hasSyncModule ? (
+            <SyncSettingsPane
+              open={settingsOpen && settingsTab === 'sync'}
+              events={eventsClient}
+              focusRef={syncFocusRef}
+              onFocusHandled={() => setSyncFocusRef(undefined)}
+              onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
+            />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
           {/* Section 1: Theme */}
           <section>
             <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>1. 视觉外观与主题令牌</div>
@@ -1665,11 +1711,11 @@ function ShellInner({
           {/* Section 3: Module Toggles & Schema-Driven / Custom Module Settings */}
           <section style={{ borderTop: '1px solid var(--color-hairline)', paddingTop: 16 }}>
             <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>3. 已接入功能模块与能力管理</div>
-            {manifests.length === 0 ? (
+            {manifests.filter((m) => m.kind !== 'system').length === 0 ? (
               <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>当前为空壳宿主（未挂载外部业务模块）。</div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {manifests.map((man) => {
+                {manifests.filter((m) => m.kind !== 'system').map((man) => {
                   const vals = moduleSettings[man.id] || {}
                   const CustomSettings = uiModuleMap.get(man.id)?.SettingsPane
                   return (
@@ -1833,6 +1879,8 @@ function ShellInner({
             </div>
             {brokerRef.current && <CapabilityBusPanel runtime={brokerRef.current} />}
           </section>
+            </div>
+          )}
         </div>
       </Dialog>
     </div>
