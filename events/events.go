@@ -24,6 +24,9 @@ const (
 	TypeModuleDataChanged = "module_data.changed"
 	TypeFeaturesChanged   = "features.changed"
 	TypeSyncStatus        = "sync.status"
+	TypeSyncConflict      = "sync.conflict"
+	TypeSyncPending       = "sync.pending"
+	TypeSyncModuleChanged = "sync.module_changed" // Payload: {"module": "<sync module id>"}
 )
 
 const (

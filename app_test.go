@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/tp-life/dashbord/pkg/workbench/core"
 	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/dashbord/pkg/workbench/syncer"
 )
 
 func TestTwoBrandedAppsRunSimultaneouslyInIsolation(t *testing.T) {
@@ -158,5 +159,87 @@ func TestSecretSettingsEncryptedAndMasked(t *testing.T) {
 	gotAfterClear := get()
 	if _, exists := gotAfterClear["api_key"]; exists {
 		t.Fatalf("expected cleared secret to be absent, got %#v", gotAfterClear)
+	}
+}
+
+func TestAppWithoutSyncDisablesSyncRoutes(t *testing.T) {
+	app, err := New(BrandConfig{
+		AppID:          "no-sync-app",
+		AppName:        "NoSync",
+		DefaultAddr:    "127.0.0.1:9604",
+		DefaultDataDir: t.TempDir(),
+	}, WithoutSync())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	h := app.BuildHandler()
+	if app.Sync() != nil {
+		t.Fatalf("expected app.Sync() == nil with WithoutSync")
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9604/api/sync/status", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on /api/sync/status with WithoutSync, got %d", rec.Code)
+	}
+}
+
+func TestAppSyncWiringOptionsAndDefaults(t *testing.T) {
+	setupCalled := false
+	app, err := New(BrandConfig{
+		AppID:          "sync-wired",
+		AppName:        "SyncWired",
+		DefaultAddr:    "127.0.0.1:9605",
+		DefaultDataDir: t.TempDir(),
+	},
+		WithSyncModuleMeta(syncer.ModuleMeta{
+			ID:             syncer.RecordsModule,
+			Title:          "自定义结构化数据",
+			DefaultEnabled: true,
+			Order:          5,
+		}),
+		WithSyncSetup(func(e *syncer.Engine) { setupCalled = true }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	h := app.BuildHandler()
+	if app.Sync() == nil || !setupCalled {
+		t.Fatalf("expected sync engine initialized and setup hook called")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9605/api/sync/modules", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/sync/modules status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var modsResp struct {
+		Modules []syncer.ModuleMeta `json:"modules"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &modsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(modsResp.Modules) != 1 || modsResp.Modules[0].ID != syncer.RecordsModule || modsResp.Modules[0].Title != "自定义结构化数据" {
+		t.Fatalf("unexpected modules response: %+v", modsResp.Modules)
+	}
+
+	reqSet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9605/api/sync/settings", nil)
+	recSet := httptest.NewRecorder()
+	h.ServeHTTP(recSet, reqSet)
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("GET /api/sync/settings status=%d body=%s", recSet.Code, recSet.Body.String())
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(recSet.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := strings.Trim(app.Brand().SyncPrefix, "/")
+	if cfg["prefix"] != wantPrefix || wantPrefix == "" {
+		t.Fatalf("expected brand SyncPrefix %q, got %v", wantPrefix, cfg["prefix"])
 	}
 }

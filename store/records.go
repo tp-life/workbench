@@ -244,7 +244,7 @@ func (s *Store) UpsertModuleRecord(rec ModuleRecord, hlcNow string) error {
 		}
 	}
 	if hlcNow == "" {
-		hlcNow = fmt.Sprintf("%016d-0000-local", time.Now().UTC().UnixMilli())
+		hlcNow = s.NextSyncHLC(time.Now())
 	}
 	for k, nv := range rec.Body {
 		delete(fieldHLCs, "del:"+k)
@@ -373,6 +373,10 @@ func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bo
 
 	searchText := deriveSearchText(remote.SearchText, mergedBody)
 	now := time.Now().UTC()
+	createdAt := now
+	if !remote.CreatedAt.IsZero() {
+		createdAt = remote.CreatedAt.UTC()
+	}
 	applySQL := fmt.Sprintf(`
 		INSERT INTO module_records(
 			module_id, collection, %[1]s, %[2]s, sealed_secret, %[3]s,
@@ -389,7 +393,7 @@ func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bo
 			updated_at = excluded.updated_at
 	`, s.recIDCol, s.recBodyCol, s.recHLCCol)
 	_, err = s.db.Exec(applySQL, remote.ModuleID, remote.Collection, remote.RecordID, bodyStr, sealed, string(fhlcRaw),
-		remote.IdxStr1, remote.IdxStr2, remote.IdxNum1, searchText, now, now, clearSecInt)
+		remote.IdxStr1, remote.IdxStr2, remote.IdxNum1, searchText, createdAt, now, clearSecInt)
 	if err == nil {
 		s.syncFTSRow(remote.ModuleID, remote.Collection, remote.RecordID, searchText)
 	}
@@ -625,4 +629,65 @@ func (s *Store) GetModuleBlob(sha string) (*ModuleBlob, error) {
 	}
 	b.Synced = syncedInt != 0
 	return &b, nil
+}
+
+// ListSyncedModuleRecords returns every record that takes part in sync (local_only = 0), across all
+// modules, with secrets revealed (the sync adapter decides whether they travel).
+func (s *Store) ListSyncedModuleRecords() ([]ModuleRecord, error) {
+	rows, err := s.db.Query(fmt.Sprintf(`SELECT module_id, collection, %s FROM module_records WHERE local_only = 0 ORDER BY module_id, collection, %s`, s.recIDCol, s.recIDCol))
+	if err != nil {
+		return nil, err
+	}
+	type key struct{ mod, col, id string }
+	var keys []key
+	for rows.Next() {
+		var k key
+		if err := rows.Scan(&k.mod, &k.col, &k.id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	err = rows.Err()
+	rows.Close() // the kernel store may run on a single connection: finish the scan before reading rows
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ModuleRecord, 0, len(keys))
+	for _, k := range keys {
+		rec, err := s.GetModuleRecord(k.mod, k.col, k.id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rec)
+	}
+	return out, nil
+}
+
+// FindModuleRecordBySyncID returns the synced record whose ModuleRecordSyncID is entityID.
+func (s *Store) FindModuleRecordBySyncID(entityID string) (*ModuleRecord, error) {
+	list, err := s.ListSyncedModuleRecords()
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if ModuleRecordSyncID(list[i].ModuleID, list[i].Collection, list[i].RecordID) == entityID {
+			return &list[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// SyncDeleteModuleRecord removes a record on behalf of the sync engine WITHOUT recording an outbox
+// change (no re-emit). Local-only records are kept.
+func (s *Store) SyncDeleteModuleRecord(moduleID, collection, recordID string) error {
+	q := fmt.Sprintf(`DELETE FROM module_records WHERE module_id = ? AND collection = ? AND %s = ? AND local_only = 0`, s.recIDCol)
+	if _, err := s.db.Exec(q, moduleID, collection, recordID); err != nil {
+		return err
+	}
+	s.syncFTSRow(moduleID, collection, recordID, "")
+	return nil
 }

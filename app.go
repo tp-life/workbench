@@ -32,6 +32,26 @@ type options struct {
 	masterKeyFD   int
 	extraBlocks   []module.HomeBlockSpec
 	beforeMigrate func(moduleID string, db *sql.DB) error
+	noSync        bool
+	syncMeta      []syncer.ModuleMeta
+	syncSetup     func(*syncer.Engine)
+}
+
+// WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
+func WithoutSync() Option {
+	return func(o *options) { o.noSync = true }
+}
+
+// WithSyncModuleMeta overrides sync module metadata (title, order, default selection, priority)
+// supplied by adapters that implement syncer.Describer.
+func WithSyncModuleMeta(meta ...syncer.ModuleMeta) Option {
+	return func(o *options) { o.syncMeta = append(o.syncMeta, meta...) }
+}
+
+// WithSyncSetup runs fn on the sync engine after adapters are registered and before it starts
+// (e.g. to mount extra preview routes or wrap Notify).
+func WithSyncSetup(fn func(*syncer.Engine)) Option {
+	return func(o *options) { o.syncSetup = fn }
 }
 
 // WithBeforeMigrate registers a hook executed right before a module's SQLite migrations run.
@@ -64,6 +84,7 @@ type App struct {
 	broker  *broker.Broker
 	mods         []module.Module
 	syncAdapters []syncer.Adapter
+	sync         *syncer.Engine
 	opts         options
 
 	server *core.Server
@@ -174,6 +195,10 @@ func (a *App) Blobs() *moduledata.Service       { a.BuildHandler(); return a.ser
 func (a *App) Extensions() *extensions.Host     { a.BuildHandler(); return a.server.Extensions }
 func (a *App) SyncAdapters() []syncer.Adapter   { return append([]syncer.Adapter(nil), a.syncAdapters...) }
 
+// Sync returns the multi-device sync engine (nil with WithoutSync). It finalizes module
+// registration: modules registered afterwards do not take part in sync.
+func (a *App) Sync() *syncer.Engine { a.BuildHandler(); return a.sync }
+
 // Register attaches one or more feature modules, immediately applying any module-scoped SQLite
 // migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.
 func (a *App) Register(mods ...module.Module) error {
@@ -212,6 +237,11 @@ func (a *App) BuildHandler() http.Handler {
 		if len(a.opts.extraBlocks) > 0 {
 			ws.SetExtraBlocks(a.opts.extraBlocks...)
 		}
+		mods := a.mods
+		if !a.opts.noSync {
+			a.sync = a.newSyncEngine()
+			mods = append(append([]module.Module(nil), a.mods...), a.sync)
+		}
 		srv := core.New(core.BrandInfo{
 			AppID:         a.brand.AppID,
 			AppName:       a.brand.AppName,
@@ -227,7 +257,7 @@ func (a *App) BuildHandler() http.Handler {
 			AllowExec:     a.brand.AllowExec,
 			RequireAuth:   a.brand.RequireAuth(),
 			DataDir:       a.brand.DataDir,
-		}, a.store, a.bus, a.broker, ws, a.mods...)
+		}, a.store, a.bus, a.broker, ws, mods...)
 		srv.AllowedHosts = a.brand.AllowedHosts
 		srv.WebFS = a.brand.WebFS
 		a.server = srv
@@ -246,6 +276,10 @@ func (a *App) Run(ctx context.Context) error {
 				lc.Start()
 			}
 		}
+	}
+
+	if a.sync != nil {
+		a.sync.Start()
 	}
 
 	if tok := a.server.PrepareSetup(); tok != "" {
