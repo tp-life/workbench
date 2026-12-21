@@ -30,16 +30,17 @@ export function SlotActionBar<TPayload = any>({
   return (
     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
       {actions.map((act) => {
-        const running = busyId === act.id
+        const actionKey = `${act.contributorId}:${act.id}`
+        const running = busyId === actionKey
         return (
           <button
-            key={`${act.contributorId}:${act.id}`}
+            key={actionKey}
             type="button"
             className="ui-btn"
             disabled={running}
             style={compact ? { height: 28, fontSize: 12, padding: '0 10px' } : undefined}
             onClick={async () => {
-              setBusyId(act.id)
+              setBusyId(actionKey)
               try {
                 await act.run(payload, ctx)
               } catch (err: any) {

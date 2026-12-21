@@ -253,7 +253,19 @@ export function MediaProvider({
         el.src = track.src
         el.volume = volume
         if (opts?.startAt && opts.startAt > 0) {
-          el.currentTime = opts.startAt
+          const targetTime = opts.startAt
+          const applySeek = () => {
+            try {
+              el.currentTime = targetTime
+            } catch {
+              // ignore out-of-range seek errors
+            }
+          }
+          if (el.readyState >= 1) {
+            applySeek()
+          } else {
+            el.addEventListener('loadedmetadata', applySeek, { once: true })
+          }
         }
         setMainStatus('loading')
         void el.play().catch(() => setMainStatus('error'))

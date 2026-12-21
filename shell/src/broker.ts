@@ -6,12 +6,17 @@ import type {
   CardSlotContribution,
   CleanupFn,
   SlotRegistryClient,
+  WorkbenchModuleContext,
 } from '@workbench/sdk'
 
 export type RemoteCapabilityInfo = BrokerCapabilityStatus
 
 type LocalHandler = {
   providerId: string
+  callCount: number
+  lastCalledAt?: string
+  lastCaller?: string
+  consumers: Set<string>
   fn: (input: any, meta: { callerId: string }) => Promise<any> | any
 }
 
@@ -23,6 +28,7 @@ export class WorkbenchBrokerRuntime {
   private slotCards = new Map<string, CardSlotContribution[]>()
   private listeners = new Set<() => void>()
   private isEnabledFn: (moduleId: string) => boolean
+  private contextResolver: ((moduleId: string) => WorkbenchModuleContext) | null = null
 
   constructor(isEnabledFn: (moduleId: string) => boolean) {
     this.isEnabledFn = isEnabledFn
@@ -31,6 +37,10 @@ export class WorkbenchBrokerRuntime {
   setEnabledCheck(fn: (moduleId: string) => boolean) {
     this.isEnabledFn = fn
     this.notify()
+  }
+
+  setContextResolver(fn: (moduleId: string) => WorkbenchModuleContext) {
+    this.contextResolver = fn
   }
 
   syncRemoteCapabilities(list: RemoteCapabilityInfo[]) {
@@ -52,9 +62,21 @@ export class WorkbenchBrokerRuntime {
 
   getTopology(): BrokerTopologySnapshot | null {
     if (!this.topology && this.localCaps.size === 0) return null
-    const mergedCaps: BrokerCapabilityStatus[] = [...(this.topology?.capabilities || [])]
+    const mergedCaps: BrokerCapabilityStatus[] = (this.topology?.capabilities || []).map((c) => {
+      const loc = this.localCaps.get(c.id)
+      if (!loc || loc.providerId !== c.provider_id) return c
+      return {
+        ...c,
+        call_count: (c.call_count || 0) + loc.callCount,
+        last_called_at: loc.lastCalledAt || c.last_called_at,
+        last_caller: loc.lastCaller || c.last_caller,
+        consumers: Array.from(new Set([...(c.consumers || []), ...loc.consumers])).sort(),
+      }
+    })
     const seen = new Set(mergedCaps.map((c) => c.id))
+    let localExtraCalls = 0
     this.localCaps.forEach((loc, id) => {
+      localExtraCalls += loc.callCount
       if (!seen.has(id)) {
         mergedCaps.push({
           id,
@@ -63,8 +85,10 @@ export class WorkbenchBrokerRuntime {
           visibility: 'public',
           provider_id: loc.providerId,
           available: this.isEnabledFn(loc.providerId),
-          call_count: 0,
-          consumers: [],
+          call_count: loc.callCount,
+          last_called_at: loc.lastCalledAt,
+          last_caller: loc.lastCaller,
+          consumers: Array.from(loc.consumers).sort(),
         })
       }
     })
@@ -76,7 +100,7 @@ export class WorkbenchBrokerRuntime {
         total_capabilities: mergedCaps.length,
         available_capabilities: availCount,
         total_slots: (this.topology?.slots || []).length,
-        total_calls: this.topology?.stats?.total_calls || 0,
+        total_calls: (this.topology?.stats?.total_calls || 0) + localExtraCalls,
       },
     }
   }
@@ -99,21 +123,46 @@ export class WorkbenchBrokerRuntime {
   }
 
   private notify() {
-    this.listeners.forEach((fn) => fn())
+    this.listeners.forEach((fn) => {
+      try {
+        fn()
+      } catch {
+        // isolate subscriber errors
+      }
+    })
   }
 
   private checkAvailableFor(callerId: string, capabilityId: string): boolean {
     if (!this.isEnabledFn(callerId)) return false
+    const rem = this.remoteCaps.get(capabilityId)
+    if (rem) return Boolean(rem.available && this.isEnabledFn(rem.provider_id))
     const loc = this.localCaps.get(capabilityId)
     if (loc && this.isEnabledFn(loc.providerId)) return true
-    const rem = this.remoteCaps.get(capabilityId)
-    return Boolean(rem && rem.available && this.isEnabledFn(rem.provider_id))
+    return false
   }
 
   clientFor(callerId: string): CapabilityBrokerClient {
     return {
       provide: (capabilityId, handler) => {
-        this.localCaps.set(capabilityId, { providerId: callerId, fn: handler })
+        if (!capabilityId.startsWith(`${callerId}.`)) {
+          throw new Error(`ERR_CAPABILITY_NAMESPACE: capability ${capabilityId} must start with ${callerId}.`)
+        }
+        const remOwner = this.remoteCaps.get(capabilityId)
+        if (remOwner && remOwner.provider_id && remOwner.provider_id !== callerId) {
+          throw new Error(`ERR_CAPABILITY_SHADOW: ${capabilityId} is already owned by ${remOwner.provider_id}`)
+        }
+        const prev = this.localCaps.get(capabilityId)
+        if (prev && prev.providerId !== callerId) {
+          throw new Error(`ERR_CAPABILITY_SHADOW: ${capabilityId} is already owned by ${prev.providerId}`)
+        }
+        this.localCaps.set(capabilityId, {
+          providerId: callerId,
+          callCount: prev?.callCount || 0,
+          lastCalledAt: prev?.lastCalledAt,
+          lastCaller: prev?.lastCaller,
+          consumers: prev?.consumers || new Set(),
+          fn: handler,
+        })
         this.notify()
         return () => {
           const cur = this.localCaps.get(capabilityId)
@@ -139,12 +188,21 @@ export class WorkbenchBrokerRuntime {
         if (!this.isEnabledFn(callerId)) {
           throw new Error(`ERR_CAPABILITY_UNAVAILABLE: caller ${callerId} is disabled`)
         }
+        const remOwner = this.remoteCaps.get(capabilityId)
         const loc = this.localCaps.get(capabilityId)
-        if (loc) {
+        if (loc && (!remOwner || remOwner.provider_id === loc.providerId)) {
           if (!this.isEnabledFn(loc.providerId)) {
             throw new Error(`ERR_CAPABILITY_UNAVAILABLE: provider ${loc.providerId} is disabled`)
           }
-          return await loc.fn(input, { callerId })
+          const res = await loc.fn(input, { callerId })
+          loc.callCount++
+          loc.lastCalledAt = new Date().toISOString()
+          loc.lastCaller = callerId
+          if (callerId && callerId !== loc.providerId) {
+            loc.consumers.add(callerId)
+          }
+          this.notify()
+          return res
         }
 
         const resp = await fetch('/api/broker/v1/call', {
@@ -161,6 +219,7 @@ export class WorkbenchBrokerRuntime {
         if (!resp.ok) {
           throw new Error(data.error || `Broker HTTP ${resp.status}`)
         }
+        void this.refreshTopology()
         return data.result
       },
       getTopology: () => this.getTopology(),
@@ -171,12 +230,20 @@ export class WorkbenchBrokerRuntime {
   slotsFor(contributorId: string): SlotRegistryClient {
     return {
       contributeAction: (contribution) => {
+        const ownerId = contributorId || contribution.contributorId
         const entry: ActionSlotContribution = {
           ...contribution,
-          contributorId: contribution.contributorId || contributorId,
+          contributorId: ownerId,
+          run: (payload, fallbackCtx) => {
+            const boundCtx = this.contextResolver ? this.contextResolver(ownerId) : fallbackCtx
+            return contribution.run(payload, boundCtx)
+          },
         }
         const prev = this.slotActions.get(entry.target) || []
-        this.slotActions.set(entry.target, [...prev.filter((x) => x.id !== entry.id), entry])
+        this.slotActions.set(
+          entry.target,
+          [...prev.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)), entry],
+        )
         this.notify()
         return () => {
           const list = this.slotActions.get(entry.target) || []
@@ -191,17 +258,31 @@ export class WorkbenchBrokerRuntime {
         const list = this.slotActions.get(targetSlot) || []
         return list.filter((item) => {
           if (!this.isEnabledFn(item.contributorId)) return false
-          if (item.when && !item.when(payload)) return false
+          if (item.when) {
+            try {
+              return Boolean(item.when(payload))
+            } catch {
+              return false
+            }
+          }
           return true
         })
       },
       contributeCard: (contribution) => {
+        const ownerId = contributorId || contribution.contributorId
         const entry: CardSlotContribution = {
           ...contribution,
-          contributorId: contribution.contributorId || contributorId,
+          contributorId: ownerId,
+          mount: (shadowRoot, container, payload, fallbackCtx) => {
+            const boundCtx = this.contextResolver ? this.contextResolver(ownerId) : fallbackCtx
+            return contribution.mount(shadowRoot, container, payload, boundCtx)
+          },
         }
         const prev = this.slotCards.get(entry.target) || []
-        this.slotCards.set(entry.target, [...prev.filter((x) => x.id !== entry.id), entry])
+        this.slotCards.set(
+          entry.target,
+          [...prev.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)), entry],
+        )
         this.notify()
         return () => {
           const list = this.slotCards.get(entry.target) || []
@@ -216,7 +297,13 @@ export class WorkbenchBrokerRuntime {
         const list = this.slotCards.get(targetSlot) || []
         return list.filter((item) => {
           if (!this.isEnabledFn(item.contributorId)) return false
-          if (item.when && !item.when(payload)) return false
+          if (item.when) {
+            try {
+              return Boolean(item.when(payload))
+            } catch {
+              return false
+            }
+          }
           return true
         })
       },

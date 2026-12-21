@@ -283,6 +283,7 @@ function ShellInner({
   const [activityOpen, setActivityOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [newPassword, setNewPassword] = useState('')
+  const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
   const [, setBrokerTick] = useState(0)
 
   const enabledMap = useMemo(() => {
@@ -344,6 +345,10 @@ function ShellInner({
     }),
     [brand, eventsClient, media, onNavigate, theme, ui],
   )
+
+  useEffect(() => {
+    brokerRef.current?.setContextResolver(makeContext)
+  }, [makeContext])
 
   const refreshWorkspace = useCallback(async () => {
     const [modRes, wsRes, actRes, topoRes, setRes] = await Promise.all([
@@ -1348,6 +1353,20 @@ function ShellInner({
                         >
                           {man.settings_schema.map((field) => {
                             const curVal = vals[field.key] ?? field.default ?? ''
+                            const draftKey = `${man.id}:${field.key}`
+                            const inputVal = settingsDrafts[draftKey] !== undefined ? settingsDrafts[draftKey] : String(curVal)
+                            const persistNextVals = async (nextVals: Record<string, any>) => {
+                              setModuleSettings((p) => ({ ...p, [man.id]: nextVals }))
+                              try {
+                                await jsonFetch('/api/settings', {
+                                  method: 'PUT',
+                                  body: JSON.stringify({ module_id: man.id, values: nextVals }),
+                                })
+                                ui.toast({ tone: 'ok', message: `已保存 ${man.title} 配置` })
+                              } catch (err: any) {
+                                ui.toast({ tone: 'error', message: err?.message || `保存 ${man.title} 配置失败` })
+                              }
+                            }
                             return (
                               <div
                                 key={field.key}
@@ -1363,32 +1382,58 @@ function ShellInner({
                                   <Switch
                                     checked={Boolean(curVal)}
                                     label={field.label}
-                                    onChange={async (next) => {
-                                      const nextVals = { ...vals, [field.key]: next }
-                                      setModuleSettings((p) => ({ ...p, [man.id]: nextVals }))
-                                      await jsonFetch('/api/settings', {
-                                        method: 'PUT',
-                                        body: JSON.stringify({ module_id: man.id, values: nextVals }),
-                                      })
-                                      ui.toast({ tone: 'ok', message: `已保存 ${man.title} 配置` })
+                                    onChange={(next) => {
+                                      void persistNextVals({ ...vals, [field.key]: next })
                                     }}
                                   />
+                                ) : field.type === 'select' ? (
+                                  <select
+                                    className="ui-select"
+                                    style={{ width: 160 }}
+                                    value={String(curVal)}
+                                    onChange={(e) => {
+                                      void persistNextVals({ ...vals, [field.key]: e.target.value })
+                                    }}
+                                  >
+                                    {(field.options || []).map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
                                 ) : (
                                   <input
                                     className="ui-input"
                                     style={{ width: 140 }}
                                     type={field.type === 'number' ? 'number' : field.type === 'secret' ? 'password' : 'text'}
-                                    value={String(curVal)}
+                                    value={inputVal}
                                     onChange={(e) => {
-                                      const v = field.type === 'number' ? Number(e.target.value) : e.target.value
-                                      setModuleSettings((p) => ({ ...p, [man.id]: { ...vals, [field.key]: v } }))
+                                      const raw = e.target.value
+                                      setSettingsDrafts((d) => ({ ...d, [draftKey]: raw }))
                                     }}
-                                    onBlur={async () => {
-                                      await jsonFetch('/api/settings', {
-                                        method: 'PUT',
-                                        body: JSON.stringify({ module_id: man.id, values: moduleSettings[man.id] || vals }),
+                                    onBlur={() => {
+                                      const raw = settingsDrafts[draftKey]
+                                      if (raw === undefined) return
+                                      setSettingsDrafts((d) => {
+                                        const next = { ...d }
+                                        delete next[draftKey]
+                                        return next
                                       })
-                                      ui.toast({ tone: 'ok', message: `已保存 ${man.title} 配置` })
+                                      let finalVal: any = raw
+                                      if (field.type === 'number') {
+                                        if (raw.trim() === '') {
+                                          finalVal = field.default ?? 0
+                                        } else {
+                                          const parsed = Number(raw)
+                                          if (!Number.isFinite(parsed)) {
+                                            ui.toast({ tone: 'warn', message: `${field.label} 请输入有效数字` })
+                                            return
+                                          }
+                                          finalVal = parsed
+                                        }
+                                      }
+                                      if (finalVal === curVal) return
+                                      void persistNextVals({ ...vals, [field.key]: finalVal })
                                     }}
                                   />
                                 )}

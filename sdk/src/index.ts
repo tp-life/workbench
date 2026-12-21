@@ -335,38 +335,80 @@ export interface EmbedBridgeConnection {
   getTheme(): 'light' | 'dark'
   onThemeChange(cb: (theme: 'light' | 'dark') => void): CleanupFn
   notify(title: string, detail?: string): void
-  callCapability<Req = any, Res = any>(capabilityId: string, input: Req): Promise<Res>
+  callCapability<Req = any, Res = any>(capabilityId: string, input: Req, opts?: { timeoutMs?: number }): Promise<Res>
+  destroy(): void
+}
+
+function isSafeCssVarName(name: string): boolean {
+  return /^--[a-zA-Z0-9_-]{1,64}$/.test(name)
+}
+
+function isSafeCssVarValue(val: unknown): val is string {
+  if (typeof val !== 'string') return false
+  const trimmed = val.trim()
+  return Boolean(trimmed && trimmed.length <= 256 && !/[;{}<>\\]/.test(trimmed))
 }
 
 export function connectEmbedBridge(targetOrigin = '*'): Promise<EmbedBridgeConnection> {
   return new Promise((resolve) => {
     let currentTheme: 'light' | 'dark' = 'light'
     const listeners = new Set<(t: 'light' | 'dark') => void>()
-    const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+    const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
     let nonce = ''
+    let activeNs: 'dashbord-embed-v1' | 'workbench-embed-v1' = 'workbench-embed-v1'
+
+    const applyTokens = (tokens: unknown) => {
+      if (!tokens || typeof tokens !== 'object' || typeof document === 'undefined') return
+      for (const [k, v] of Object.entries(tokens as Record<string, unknown>)) {
+        if (isSafeCssVarName(k) && isSafeCssVarValue(v)) {
+          document.documentElement.style.setProperty(k, v.trim())
+        }
+      }
+    }
 
     const onMessage = (ev: MessageEvent) => {
+      if (!ev || typeof window === 'undefined' || ev.source !== window.parent) return
       const msg = ev.data
-      if (!msg || typeof msg !== 'object' || msg.ns !== 'workbench-embed-v1') return
+      if (!msg || typeof msg !== 'object') return
+      if (msg.ns !== 'workbench-embed-v1' && msg.ns !== 'dashbord-embed-v1') return
+
       if (msg.type === 'init') {
-        nonce = msg.nonce || ''
+        const incomingNonce = String(msg.channelNonce || msg.nonce || '')
+        if (!incomingNonce) return
+        if (nonce && incomingNonce !== nonce) return
+        nonce = incomingNonce
+        activeNs = msg.ns
         currentTheme = msg.theme === 'dark' ? 'dark' : 'light'
-        document.documentElement.dataset.theme = currentTheme
-        if (msg.tokens && typeof msg.tokens === 'object') {
-          for (const [k, v] of Object.entries(msg.tokens)) {
-            document.documentElement.style.setProperty(k, String(v))
-          }
+        if (typeof document !== 'undefined') {
+          document.documentElement.dataset.theme = currentTheme
         }
+        applyTokens(msg.cssVars || msg.tokens)
         resolve(conn)
-      } else if (msg.type === 'theme') {
+        return
+      }
+
+      const msgNonce = String(msg.channelNonce || msg.nonce || '')
+      if (!nonce || msgNonce !== nonce) return
+
+      if (msg.type === 'theme') {
         currentTheme = msg.theme === 'dark' ? 'dark' : 'light'
-        document.documentElement.dataset.theme = currentTheme
-        listeners.forEach((fn) => fn(currentTheme))
-      } else if (msg.type === 'rpc-result' && msg.reqId) {
+        if (typeof document !== 'undefined') {
+          document.documentElement.dataset.theme = currentTheme
+        }
+        applyTokens(msg.cssVars || msg.tokens)
+        listeners.forEach((fn) => {
+          try {
+            fn(currentTheme)
+          } catch {
+            // isolate listener errors
+          }
+        })
+      } else if ((msg.type === 'rpc-result' || msg.type === 'rpc-reply') && msg.reqId) {
         const req = pending.get(msg.reqId)
         if (req) {
           pending.delete(msg.reqId)
-          if (msg.error) req.reject(new Error(msg.error))
+          clearTimeout(req.timer)
+          if (msg.ok === false || msg.error) req.reject(new Error(String(msg.error || 'Host RPC error')))
           else req.resolve(msg.result)
         }
       }
@@ -381,20 +423,56 @@ export function connectEmbedBridge(targetOrigin = '*'): Promise<EmbedBridgeConne
         return () => listeners.delete(cb)
       },
       notify: (title, detail) => {
-        window.parent.postMessage({ ns: 'workbench-embed-v1', nonce, type: 'notify', title, detail }, targetOrigin)
-      },
-      callCapability: (capabilityId, input) => {
-        const reqId = Math.random().toString(36).slice(2)
-        return new Promise((res, rej) => {
-          pending.set(reqId, { resolve: res, reject: rej })
+        if (!nonce || !window.parent || window.parent === window) return
+        if (activeNs === 'dashbord-embed-v1') {
           window.parent.postMessage(
-            { ns: 'workbench-embed-v1', nonce, type: 'call-cap', reqId, capabilityId, input },
+            { ns: activeNs, channelNonce: nonce, type: 'rpc', reqId: Math.random().toString(36).slice(2), method: 'notify', params: { title, detail } },
             targetOrigin,
           )
+        } else {
+          window.parent.postMessage({ ns: activeNs, nonce, type: 'notify', title, detail }, targetOrigin)
+        }
+      },
+      callCapability: (capabilityId, input, opts) => {
+        if (!nonce || !window.parent || window.parent === window) {
+          return Promise.reject(new Error('Embed bridge not initialized'))
+        }
+        const reqId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Math.random().toString(36).slice(2)
+        const waitMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 15000
+        return new Promise((res, rej) => {
+          const timer = setTimeout(() => {
+            if (!pending.has(reqId)) return
+            pending.delete(reqId)
+            rej(new Error(`Embed capability call timeout: ${capabilityId}`))
+          }, waitMs)
+          pending.set(reqId, { resolve: res, reject: rej, timer })
+          if (activeNs === 'dashbord-embed-v1') {
+            window.parent.postMessage(
+              { ns: activeNs, channelNonce: nonce, type: 'rpc', reqId, method: 'capabilities.call', params: { capability: capabilityId, input, timeoutMs: opts?.timeoutMs } },
+              targetOrigin,
+            )
+          } else {
+            window.parent.postMessage(
+              { ns: activeNs, nonce, type: 'call-cap', reqId, capabilityId, input },
+              targetOrigin,
+            )
+          }
         })
+      },
+      destroy: () => {
+        window.removeEventListener('message', onMessage)
+        pending.forEach((p) => {
+          clearTimeout(p.timer)
+          p.reject(new Error('Embed bridge destroyed'))
+        })
+        pending.clear()
+        listeners.clear()
       },
     }
 
-    window.parent.postMessage({ ns: 'workbench-embed-v1', type: 'ready' }, targetOrigin)
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ ns: 'workbench-embed-v1', type: 'ready' }, targetOrigin)
+      window.parent.postMessage({ ns: 'dashbord-embed-v1', type: 'hello', sdkVersion: '1.0.0' }, targetOrigin)
+    }
   })
 }
