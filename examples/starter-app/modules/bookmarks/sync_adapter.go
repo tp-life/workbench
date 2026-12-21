@@ -7,9 +7,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/events"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
-	"github.com/tp-life/dashbord/pkg/workbench/syncer"
+	"github.com/tp-life/workbench/events"
+	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
 )
 
 // SyncModule is the bookmarks sync module ID (the key in the sync settings' module selection).

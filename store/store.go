@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
-	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/workbench/crypto"
+	"github.com/tp-life/workbench/module"
 	_ "modernc.org/sqlite"
 )
 

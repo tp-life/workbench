@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 type describedKV struct {

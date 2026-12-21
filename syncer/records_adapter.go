@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // RecordsModule is the sync module ID of the kernel's structured record store (module_records).

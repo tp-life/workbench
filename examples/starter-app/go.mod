@@ -1,10 +1,10 @@
-module github.com/tp-life/dashbord/examples/starter-app
+module github.com/tp-life/workbench/examples/starter-app
 
 go 1.26.0
 
 require (
 	github.com/go-chi/chi/v5 v5.2.1
-	github.com/tp-life/dashbord/pkg/workbench v0.0.0
+	github.com/tp-life/workbench v0.0.0
 )
 
 require (
@@ -23,4 +23,4 @@ require (
 	modernc.org/sqlite v1.37.0 // indirect
 )
 
-replace github.com/tp-life/dashbord/pkg/workbench => ../../pkg/workbench
+replace github.com/tp-life/workbench => ../..

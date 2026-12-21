@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
-	"github.com/tp-life/dashbord/pkg/workbench/module"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/crypto"
+	"github.com/tp-life/workbench/module"
+	"github.com/tp-life/workbench/store"
 )
 
 type stubHomeMod struct {

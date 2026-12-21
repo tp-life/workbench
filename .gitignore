@@ -1,0 +1,10 @@
+bin/
+dist/
+node_modules/
+packages/*/dist/
+packages/*/node_modules/
+*.db
+*.db-shm
+*.db-wal
+*.tgz
+.DS_Store

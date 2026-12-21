@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // MaxEntityPayloadBytes guards single-entity size (2 MiB uncompressed) to protect cloud free-tier quotas.

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
+	"github.com/tp-life/workbench/crypto"
 )
 
 // SyncTables owns the sync engine's local bookkeeping tables (sync_state, sync_outbox,

@@ -18,12 +18,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tp-life/dashbord/pkg/workbench"
-	"github.com/tp-life/dashbord/pkg/workbench/broker"
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
-	"github.com/tp-life/dashbord/pkg/workbench/events"
-	"github.com/tp-life/dashbord/pkg/workbench/module"
-	wbstore "github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench"
+	"github.com/tp-life/workbench/broker"
+	"github.com/tp-life/workbench/crypto"
+	"github.com/tp-life/workbench/events"
+	"github.com/tp-life/workbench/module"
+	wbstore "github.com/tp-life/workbench/store"
 )
 
 // Spec configures a compliance test run for one compiled Workbench Go module.

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // ModuleMeta describes a sync module to the engine and the settings UI.

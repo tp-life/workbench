@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/httpx"
+	"github.com/tp-life/workbench/httpx"
 )
 
 // IdempotentResponse is a cached 2xx HTTP reply for an Idempotency-Key write request.

@@ -1,5 +1,5 @@
 // Command starter-app ("StarterHub") is a standalone custom application built on top of the
-// extracted Workbench Host Kernel (`github.com/tp-life/dashbord/pkg/workbench`).
+// extracted Workbench Host Kernel (`github.com/tp-life/workbench`).
 //
 // It runs alongside `dashbord` on the same machine with zero port, SQLite, cookie, or localStorage
 // collisions:
@@ -16,12 +16,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/tp-life/dashbord/examples/starter-app/modules/bookmarks"
-	"github.com/tp-life/dashbord/examples/starter-app/modules/pomodoro"
-	"github.com/tp-life/dashbord/examples/starter-app/webui"
-	"github.com/tp-life/dashbord/pkg/workbench"
-	"github.com/tp-life/dashbord/pkg/workbench/datadir"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/examples/starter-app/modules/bookmarks"
+	"github.com/tp-life/workbench/examples/starter-app/modules/pomodoro"
+	"github.com/tp-life/workbench/examples/starter-app/webui"
+	"github.com/tp-life/workbench"
+	"github.com/tp-life/workbench/datadir"
+	"github.com/tp-life/workbench/store"
 )
 
 var version = "0.1.0"

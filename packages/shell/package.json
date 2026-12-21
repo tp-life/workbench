@@ -20,11 +20,9 @@
   "files": [
     "dist"
   ],
-  "dependencies": {
-    "@workbench/sdk": "^0.1.0",
-    "@workbench/ui": "^0.1.0"
-  },
   "peerDependencies": {
+    "@workbench/sdk": "^0.1.0",
+    "@workbench/ui": "^0.1.0",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

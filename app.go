@@ -12,17 +12,17 @@ import (
 	"os"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/broker"
-	"github.com/tp-life/dashbord/pkg/workbench/core"
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
-	"github.com/tp-life/dashbord/pkg/workbench/datadir"
-	"github.com/tp-life/dashbord/pkg/workbench/events"
-	"github.com/tp-life/dashbord/pkg/workbench/extensions"
-	"github.com/tp-life/dashbord/pkg/workbench/module"
-	"github.com/tp-life/dashbord/pkg/workbench/moduledata"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
-	"github.com/tp-life/dashbord/pkg/workbench/syncer"
-	"github.com/tp-life/dashbord/pkg/workbench/workspace"
+	"github.com/tp-life/workbench/broker"
+	"github.com/tp-life/workbench/core"
+	"github.com/tp-life/workbench/crypto"
+	"github.com/tp-life/workbench/datadir"
+	"github.com/tp-life/workbench/events"
+	"github.com/tp-life/workbench/extensions"
+	"github.com/tp-life/workbench/module"
+	"github.com/tp-life/workbench/moduledata"
+	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
+	"github.com/tp-life/workbench/workspace"
 )
 
 type Option func(*options)

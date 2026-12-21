@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // ConflictView is the UI-safe representation of a SyncConflict with all secrets redacted.

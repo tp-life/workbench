@@ -1,4 +1,4 @@
-module github.com/tp-life/dashbord/pkg/workbench
+module github.com/tp-life/workbench
 
 go 1.26.0
 

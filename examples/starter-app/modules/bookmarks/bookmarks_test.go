@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/tp-life/dashbord/examples/starter-app/modules/bookmarks"
-	"github.com/tp-life/dashbord/pkg/workbench"
+	"github.com/tp-life/workbench/examples/starter-app/modules/bookmarks"
+	"github.com/tp-life/workbench"
 )
 
 func TestBookmarksModuleAndCapabilityBroker(t *testing.T) {

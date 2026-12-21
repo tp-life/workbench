@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tp-life/dashbord/pkg/workbench/objstore"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/objstore"
+	"github.com/tp-life/workbench/store"
 )
 
 // S3Backend adapts objstore.Client to Backend under a fixed prefix.

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
+	"github.com/tp-life/workbench/crypto"
 )
 
 func openTestStore(t *testing.T) (*Store, string, *crypto.Cipher) {

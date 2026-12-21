@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // HLC is a Hybrid Logical Clock timestamp: (wall_ms, counter, device_id).

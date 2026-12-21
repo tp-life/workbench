@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // DecisionKind classifies how an adapter should handle an incoming remote ChangeRecord.

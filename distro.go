@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/workbench/module"
 )
 
 // DistroManifest defines a zero-compile custom workbench distribution (Mode B).

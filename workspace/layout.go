@@ -3,7 +3,7 @@ package workspace
 import (
 	"strings"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // PluginBlockPrefix marks frontend plugin blocks ("plugin:<id>:<widget>") and rail entries

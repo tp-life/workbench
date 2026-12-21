@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tp-life/dashbord/pkg/workbench/crypto"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/crypto"
+	"github.com/tp-life/workbench/store"
 )
 
 func openTestRecordsDevice(t *testing.T, name string, be Backend, includeCreds bool) (*store.Store, *Engine) {

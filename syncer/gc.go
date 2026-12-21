@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 // ComputeUsage scans the bucket under prefix and aggregates byte usage by sync module and backup device.

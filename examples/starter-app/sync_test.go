@@ -8,11 +8,11 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/tp-life/dashbord/examples/starter-app/modules/bookmarks"
-	"github.com/tp-life/dashbord/examples/starter-app/modules/pomodoro"
-	"github.com/tp-life/dashbord/pkg/workbench"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
-	"github.com/tp-life/dashbord/pkg/workbench/syncer"
+	"github.com/tp-life/workbench/examples/starter-app/modules/bookmarks"
+	"github.com/tp-life/workbench/examples/starter-app/modules/pomodoro"
+	"github.com/tp-life/workbench"
+	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
 )
 
 type device struct {

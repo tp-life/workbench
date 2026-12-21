@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/workbench/module"
 )
 
 func TestBrokerConfusedDeputyCallLocalAndCycleDetection(t *testing.T) {

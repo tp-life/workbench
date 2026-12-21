@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench/store"
 )
 
 func setupTestKVEngine(t *testing.T, be Backend, name string) (*Engine, *kvAdapter, *store.Store) {

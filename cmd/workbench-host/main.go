@@ -14,9 +14,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/tp-life/dashbord/pkg/workbench"
-	"github.com/tp-life/dashbord/pkg/workbench/datadir"
-	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/workbench"
+	"github.com/tp-life/workbench/datadir"
+	"github.com/tp-life/workbench/store"
 )
 
 var version = "dev"

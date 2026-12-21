@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"sort"
 
-	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/workbench/module"
 )
 
 // ConnectorsSlot marks where enabled external-tool cards sit in a home order by default.
