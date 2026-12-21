@@ -75,8 +75,10 @@ type ApplyOpts struct {
 	IncludeCredentials bool
 	LocalDeviceID      string
 	LocalDeviceName    string
-	ProxydApplyMode    string // preview | auto
-	Clock              *Clock
+	// ApplyMode is "preview" (stage remote changes for the user; PendingPreviewer adapters) or
+	// "auto". Restores always use "preview".
+	ApplyMode string
+	Clock     *Clock
 }
 
 // ApplyResult summarizes applying one remote ChangeRecord locally.
@@ -89,7 +91,7 @@ type ApplyResult struct {
 	NewFieldHLCs map[string]string
 	Conflict     *store.SyncConflict
 	ExtraPush    []ChangeRecord // e.g., deterministic note conflict copy created locally
-	PendingEvent string         // e.g., events.TypeSyncProxydPending
+	PendingEvent string         // non-empty: remote changes were staged for preview; reported as NoticePending with this Event
 	NotifyChange bool           // notify UI that module data changed
 }
 
