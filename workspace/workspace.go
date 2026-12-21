@@ -30,13 +30,6 @@ type BlockMeta struct {
 	DefaultSide bool   `json:"default_side,omitempty"`
 }
 
-type Layout struct {
-	Order  []string       `json:"order"`
-	Hidden []string       `json:"hidden"`
-	Spans  map[string]int `json:"spans,omitempty"`
-	Side   []string       `json:"side,omitempty"`
-}
-
 type SummaryResponse struct {
 	Summaries   []module.Summary `json:"summaries"`
 	Blocks      []BlockMeta      `json:"blocks"`
@@ -268,82 +261,15 @@ func (e *Engine) MergeLayout(saved store.WorkbenchLayout, edit Layout) store.Wor
 		return store.WorkbenchLayout{Order: []string{}, Hidden: []string{}}
 	}
 	catalog := e.collectCatalog()
-	known := map[string]bool{}
-	visible := map[string]bool{}
+	known := make([]string, 0, len(catalog))
+	visible := make([]string, 0, len(catalog))
 	for _, c := range catalog {
-		known[c.spec.ID] = true
+		known = append(known, c.spec.ID)
 		if c.visible {
-			visible[c.spec.ID] = true
+			visible = append(visible, c.spec.ID)
 		}
 	}
-	isPreservable := func(id string) bool {
-		return known[id] || len(id) > 7 && id[:7] == "plugin:"
-	}
-
-	order := []string{}
-	seen := map[string]bool{}
-	for _, id := range edit.Order {
-		if isPreservable(id) && !seen[id] {
-			seen[id] = true
-			order = append(order, id)
-		}
-	}
-	// Preserve currently hidden/disabled module blocks from previous saved layout.
-	for _, id := range saved.Order {
-		if isPreservable(id) && !visible[id] && !seen[id] {
-			seen[id] = true
-			order = append(order, id)
-		}
-	}
-
-	hidden := []string{}
-	seenH := map[string]bool{}
-	for _, id := range edit.Hidden {
-		if isPreservable(id) && !seenH[id] {
-			seenH[id] = true
-			hidden = append(hidden, id)
-		}
-	}
-	for _, id := range saved.Hidden {
-		if isPreservable(id) && !visible[id] && !seenH[id] {
-			seenH[id] = true
-			hidden = append(hidden, id)
-		}
-	}
-
-	spans := map[string]int{}
-	for k, v := range saved.Spans {
-		if isPreservable(k) && !visible[k] {
-			spans[k] = v
-		}
-	}
-	for k, v := range edit.Spans {
-		if isPreservable(k) && (v == 3 || v == 4 || v == 6 || v == 8 || v == 12) {
-			spans[k] = v
-		}
-	}
-
-	side := []string{}
-	seenS := map[string]bool{}
-	for _, id := range edit.Side {
-		if isPreservable(id) && !seenS[id] {
-			seenS[id] = true
-			side = append(side, id)
-		}
-	}
-	for _, id := range saved.Side {
-		if isPreservable(id) && !visible[id] && !seenS[id] {
-			seenS[id] = true
-			side = append(side, id)
-		}
-	}
-
-	return store.WorkbenchLayout{
-		Order:  order,
-		Hidden: hidden,
-		Spans:  spans,
-		Side:   side,
-	}
+	return Merge(saved, edit, visible, known)
 }
 
 func (e *Engine) ComputeSummary(ctx context.Context) (*SummaryResponse, error) {
