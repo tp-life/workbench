@@ -24,7 +24,7 @@ func TestBookmarksModuleAndCapabilityBroker(t *testing.T) {
 	}
 	defer app.Close()
 
-	bm, err := bookmarks.New(app.DB(), app.Events(), app.Broker())
+	bm, err := bookmarks.New(app.Store(), app.Events(), app.Broker())
 	if err != nil {
 		t.Fatalf("bookmarks.New: %v", err)
 	}

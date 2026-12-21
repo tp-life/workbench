@@ -5,6 +5,8 @@
 //  2. Declarative Home block contribution (`module.HomeContributor`) & 4-metric Summary (`module.Summarizer`)
 //  3. Exposing a versioned cross-module capability (`bookmarks.quick_save.v1`) on `broker.Broker`
 //  4. Declaring a typed extension slot (`bookmarks.item.actions`) for companion modules to inject actions
+//  5. Multi-device sync (`syncer.Provider` -> sync_adapter.go): every local write records an outbox
+//     change keyed by the item's stable UID
 package bookmarks
 
 import (
@@ -18,10 +20,12 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/tp-life/dashbord/pkg/workbench/broker"
 	"github.com/tp-life/dashbord/pkg/workbench/events"
 	"github.com/tp-life/dashbord/pkg/workbench/httpx"
 	"github.com/tp-life/dashbord/pkg/workbench/module"
+	"github.com/tp-life/dashbord/pkg/workbench/store"
 )
 
 const CapabilityQuickSave = "bookmarks.quick_save.v1"
@@ -29,6 +33,7 @@ const SlotItemActions = "bookmarks.item.actions"
 
 type Item struct {
 	ID        int64     `json:"id"`
+	UID       string    `json:"uid"`
 	Title     string    `json:"title"`
 	URL       string    `json:"url"`
 	Note      string    `json:"note"`
@@ -39,12 +44,14 @@ type Item struct {
 }
 
 type Module struct {
-	db  *sql.DB
-	bus *events.Bus
+	db     *sql.DB
+	ledger *store.SyncTables
+	bus    *events.Bus
 }
 
-func New(db *sql.DB, bus *events.Bus, brk *broker.Broker) (*Module, error) {
-	m := &Module{db: db, bus: bus}
+// New creates the module over the kernel store (its DB and sync ledger).
+func New(st *store.Store, bus *events.Bus, brk *broker.Broker) (*Module, error) {
+	m := &Module{db: st.DB(), ledger: st.SyncTables, bus: bus}
 	if brk != nil {
 		err := brk.Provide("bookmarks", module.CapabilitySpec{
 			ID:          CapabilityQuickSave,
@@ -80,6 +87,36 @@ func (m *Module) Migrations() []module.Migration {
 				);
 				CREATE INDEX IF NOT EXISTS idx_bookmarks_items_created ON bookmarks_items(created_at DESC);
 			`,
+		},
+		{
+			// v2: a stable UID per item is the sync EntityID (local autoincrement IDs differ per device).
+			Version: 2,
+			UpFunc: func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`ALTER TABLE bookmarks_items ADD COLUMN uid TEXT NOT NULL DEFAULT ''`); err != nil {
+					return err
+				}
+				rows, err := tx.Query(`SELECT id FROM bookmarks_items WHERE uid = ''`)
+				if err != nil {
+					return err
+				}
+				var ids []int64
+				for rows.Next() {
+					var id int64
+					if err := rows.Scan(&id); err != nil {
+						rows.Close()
+						return err
+					}
+					ids = append(ids, id)
+				}
+				rows.Close()
+				for _, id := range ids {
+					if _, err := tx.Exec(`UPDATE bookmarks_items SET uid = ? WHERE id = ?`, uuid.NewString(), id); err != nil {
+						return err
+					}
+				}
+				_, err = tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_items_uid ON bookmarks_items(uid)`)
+				return err
+			},
 		},
 	}
 }
@@ -182,16 +219,19 @@ func (m *Module) Insert(ctx context.Context, in quickSaveInput) (Item, error) {
 		starInt = 1
 	}
 
+	uid := uuid.NewString()
 	res, err := m.db.ExecContext(ctx, `
-		INSERT INTO bookmarks_items(title, url, note, tag, source, starred, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, title, strings.TrimSpace(in.URL), strings.TrimSpace(in.Note), tag, source, starInt, now)
+		INSERT INTO bookmarks_items(uid, title, url, note, tag, source, starred, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, uid, title, strings.TrimSpace(in.URL), strings.TrimSpace(in.Note), tag, source, starInt, now)
 	if err != nil {
 		return Item{}, err
 	}
 	id, _ := res.LastInsertId()
+	m.recordChange(uid, false)
 	item := Item{
 		ID:        id,
+		UID:       uid,
 		Title:     title,
 		URL:       strings.TrimSpace(in.URL),
 		Note:      strings.TrimSpace(in.Note),
@@ -238,7 +278,7 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 	tag := strings.TrimSpace(r.URL.Query().Get("tag"))
 	starredOnly := r.URL.Query().Get("starred") == "1"
 
-	query := `SELECT id, title, url, note, tag, source, starred, created_at FROM bookmarks_items WHERE 1=1`
+	query := `SELECT id, uid, title, url, note, tag, source, starred, created_at FROM bookmarks_items WHERE 1=1`
 	var args []any
 	if tag != "" {
 		query += ` AND tag = ?`
@@ -260,7 +300,7 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var it Item
 		var starInt int
-		if err := rows.Scan(&it.ID, &it.Title, &it.URL, &it.Note, &it.Tag, &it.Source, &starInt, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.UID, &it.Title, &it.URL, &it.Note, &it.Tag, &it.Source, &starInt, &it.CreatedAt); err != nil {
 			httpx.WriteErr(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -290,11 +330,17 @@ func (m *Module) handleToggleStar(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, errors.New("invalid id"))
 		return
 	}
+	uid, err := m.uidOf(r.Context(), id)
+	if err != nil {
+		httpx.WriteErr(w, http.StatusNotFound, err)
+		return
+	}
 	_, err = m.db.ExecContext(r.Context(), `UPDATE bookmarks_items SET starred = CASE WHEN starred = 1 THEN 0 ELSE 1 END WHERE id = ?`, id)
 	if err != nil {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	m.recordChange(uid, false)
 	if m.bus != nil {
 		m.bus.Publish(events.Event{Type: "bookmarks.changed", Source: "bookmarks"})
 	}
@@ -307,11 +353,21 @@ func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, errors.New("invalid id"))
 		return
 	}
+	uid, err := m.uidOf(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if err != nil {
+		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	_, err = m.db.ExecContext(r.Context(), `DELETE FROM bookmarks_items WHERE id = ?`, id)
 	if err != nil {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	m.recordChange(uid, true)
 	if m.bus != nil {
 		m.bus.Publish(events.Event{Type: "bookmarks.changed", Source: "bookmarks"})
 	}
