@@ -44,6 +44,10 @@ type Migration struct {
 	Version int
 	UpSQL   string
 	UpFunc  func(tx *sql.Tx) error
+	// LegacyTables names tables a migration may create outside the module's table namespace. Only
+	// for modules extracted from the flagship whose tables predate the namespace rule (e.g. the
+	// deploy module's hosts / deployments); new tables must use the module prefix.
+	LegacyTables []string
 }
 
 // Migrator is optionally implemented by compiled Go modules that maintain their own SQLite tables.

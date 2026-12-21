@@ -473,6 +473,12 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 	if err != nil {
 		return err
 	}
+	legacy := map[string]bool{}
+	for _, m := range migrations {
+		for _, t := range m.LegacyTables {
+			legacy[t] = true
+		}
+	}
 
 	for _, m := range migrations {
 		if m.Version <= current {
@@ -514,7 +520,7 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 		return err
 	}
 	for tbl := range afterTables {
-		if beforeTables[tbl] {
+		if beforeTables[tbl] || legacy[tbl] {
 			continue
 		}
 		if tbl != moduleID && !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) && (singularPrefix == "" || !strings.HasPrefix(tbl, singularPrefix)) {
