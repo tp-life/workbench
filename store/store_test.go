@@ -120,4 +120,43 @@ func TestModuleRecordsSyncNoReEmitAndFieldMerge(t *testing.T) {
 	if err != nil || len(stats) != 1 || stats[0].RecordCount != 1 || stats[0].SyncedBytes <= 0 {
 		t.Fatalf("unexpected collection stats: %+v (err=%v)", stats, err)
 	}
+
+	// Verify unchanged field keeps its original HLC, deleted field records del:<key>, and ClearSecrets clears secrets.
+	if err := st.UpsertModuleRecord(ModuleRecord{
+		ModuleID:     "cover-studio",
+		Collection:   "projects",
+		RecordID:     "p1",
+		Body:         map[string]any{"title": "Local Title", "height": float64(720)}, // "width" deleted, "title" unchanged
+		ClearSecrets: true,
+	}, "000300-0000-devA"); err != nil {
+		t.Fatalf("upsert update: %v", err)
+	}
+	afterLocal, err := st.GetModuleRecord("cover-studio", "projects", "p1")
+	if err != nil {
+		t.Fatalf("get after local update: %v", err)
+	}
+	if afterLocal.FieldHLCs["title"] != "000100-0000-devA" {
+		t.Fatalf("unchanged field 'title' HLC was overwritten: %v", afterLocal.FieldHLCs)
+	}
+	if afterLocal.FieldHLCs["del:width"] != "000300-0000-devA" {
+		t.Fatalf("deleted field 'width' tombstone missing: %v", afterLocal.FieldHLCs)
+	}
+	if len(afterLocal.Secrets) != 0 {
+		t.Fatalf("expected ClearSecrets to clear secrets, got %v", afterLocal.Secrets)
+	}
+
+	// Stale remote replay containing "width" with older HLC must NOT resurrect deleted "width".
+	if err := st.SyncApplyModuleRecord(ModuleRecord{
+		ModuleID:   "cover-studio",
+		Collection: "projects",
+		RecordID:   "p1",
+		Body:       map[string]any{"title": "Local Title", "width": float64(1200)},
+		FieldHLCs:  map[string]string{"title": "000100-0000-devA", "width": "000150-0000-devB"},
+	}, true); err != nil {
+		t.Fatalf("sync apply stale width: %v", err)
+	}
+	afterStale, _ := st.GetModuleRecord("cover-studio", "projects", "p1")
+	if _, resurrected := afterStale.Body["width"]; resurrected {
+		t.Fatalf("deleted field 'width' was resurrected by older remote HLC: %#v", afterStale.Body)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,11 +61,12 @@ type DynamicConnector struct {
 
 // Host manages runtime ESM plugins and external connectors inside a Workbench instance.
 type Host struct {
-	Store      *store.Store
-	Broker     *broker.Broker
-	Events     *events.Bus
-	PluginsDir string
-	HTTPClient *http.Client
+	Store           *store.Store
+	Broker          *broker.Broker
+	Events          *events.Bus
+	PluginsDir      string
+	HTTPClient      *http.Client
+	AllowPrivateNet func() bool
 }
 
 var (
@@ -135,15 +137,286 @@ func (h *Host) Mount(r chi.Router) {
 	r.Put("/extensions/v1/plugins/{id}", h.handleUpsertPlugin)
 	r.Delete("/extensions/v1/plugins/{id}", h.handleDeletePlugin)
 	r.Post("/plugin-host/v1/{id}/capabilities/call", h.handlePluginCapCall)
+	r.Post("/plugin-host/v1/{id}/notify", h.handlePluginNotify)
+	r.Get("/plugin-host/v1/{id}/db/{collection}", h.handlePluginDBQuery)
+	r.Get("/plugin-host/v1/{id}/db/{collection}/{recordID}", h.handlePluginDBGet)
+	r.Put("/plugin-host/v1/{id}/db/{collection}/{recordID}", h.handlePluginDBPut)
+	r.Delete("/plugin-host/v1/{id}/db/{collection}/{recordID}", h.handlePluginDBDelete)
 
 	// 2. Dynamic External Connectors Registry, Sandboxed Broker Gateway & Tier 3 Sync Bridge
 	r.Get("/extensions/v1/connectors", h.handleListConnectors)
 	r.Put("/extensions/v1/connectors/{id}", h.handleUpsertConnector)
 	r.Delete("/extensions/v1/connectors/{id}", h.handleDeleteConnector)
 	r.Post("/connector-host/v1/{id}/capabilities/call", h.handleConnectorCapCall)
+	r.Post("/connector-host/v1/{id}/notify", h.handleConnectorNotify)
+	r.Get("/connector-host/v1/{id}/db/{collection}", h.handleConnectorDBQuery)
+	r.Get("/connector-host/v1/{id}/db/{collection}/{recordID}", h.handleConnectorDBGet)
+	r.Put("/connector-host/v1/{id}/db/{collection}/{recordID}", h.handleConnectorDBPut)
+	r.Delete("/connector-host/v1/{id}/db/{collection}/{recordID}", h.handleConnectorDBDelete)
 	r.Get("/connectors/v1/{id}/settings", h.handleGetConnectorSettings)
 	r.Put("/connectors/v1/{id}/settings", h.handlePutConnectorSettings)
 	r.Post("/connectors/v1/{id}/sync/{action}", h.handleConnectorSyncBridge)
+}
+
+var errPrivateNetBlocked = errors.New("目标地址属于本机或内网：当前为服务器模式且未放开内网访问，已拒绝")
+
+func isDisallowedPrivateIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func (h *Host) privateNetAllowed() bool {
+	if h.AllowPrivateNet == nil {
+		return true
+	}
+	return h.AllowPrivateNet()
+}
+
+func (h *Host) checkTargetURL(ctx context.Context, rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("invalid connector base_url")
+	}
+	if !h.privateNetAllowed() {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); ip != nil {
+			if isDisallowedPrivateIP(ip) {
+				return nil, errPrivateNetBlocked
+			}
+		} else {
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("无法解析连接器主机地址")
+			}
+			for _, addr := range ips {
+				if isDisallowedPrivateIP(addr.IP) {
+					return nil, errPrivateNetBlocked
+				}
+			}
+		}
+	}
+	return u, nil
+}
+
+func hasPerm(perms []string, target string) bool {
+	for _, p := range perms {
+		if p == target || p == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) loadPluginPerms(id string) ([]string, error) {
+	var en int
+	var permsStr string
+	err := h.Store.DB().QueryRow(`SELECT enabled, granted_perms FROM plugins WHERE id = ?`, id).Scan(&en, &permsStr)
+	if errors.Is(err, sql.ErrNoRows) || en == 0 {
+		return nil, errors.New("plugin not enabled")
+	}
+	if err != nil {
+		return nil, err
+	}
+	var perms []string
+	_ = json.Unmarshal([]byte(permsStr), &perms)
+	return perms, nil
+}
+
+func (h *Host) loadConnectorPerms(id string) ([]string, error) {
+	var en int
+	var permsStr string
+	err := h.Store.DB().QueryRow(`SELECT enabled, granted_perms FROM dynamic_connectors WHERE id = ?`, id).Scan(&en, &permsStr)
+	if errors.Is(err, sql.ErrNoRows) || en == 0 {
+		return nil, errors.New("connector not enabled")
+	}
+	if err != nil {
+		return nil, err
+	}
+	var perms []string
+	_ = json.Unmarshal([]byte(permsStr), &perms)
+	return perms, nil
+}
+
+func (h *Host) handleExtensionNotify(w http.ResponseWriter, r *http.Request, ownerID string, loadPerms func(string) ([]string, error)) {
+	perms, err := loadPerms(ownerID)
+	if err != nil || !hasPerm(perms, "notify") {
+		httpx.WriteErr(w, http.StatusForbidden, errors.New("missing notify permission"))
+		return
+	}
+	var in struct {
+		Title    string `json:"title"`
+		Summary  string `json:"summary"`
+		Detail   string `json:"detail"`
+		Message  string `json:"message"`
+		Severity string `json:"severity"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&in); err != nil {
+		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	summary := strings.TrimSpace(in.Title)
+	if summary == "" {
+		summary = strings.TrimSpace(in.Summary)
+	}
+	if summary == "" {
+		summary = strings.TrimSpace(in.Message)
+	}
+	if summary == "" {
+		httpx.WriteErr(w, http.StatusBadRequest, errors.New("missing notification title"))
+		return
+	}
+	detail := strings.TrimSpace(in.Detail)
+	if detail == "" && in.Message != "" && in.Message != summary {
+		detail = strings.TrimSpace(in.Message)
+	}
+	sev := strings.TrimSpace(in.Severity)
+	if sev == "" {
+		sev = "info"
+	}
+	_ = h.Store.AppendActivity("extension.notify", ownerID, sev, summary, detail, "")
+	if h.Events != nil {
+		h.Events.Publish(events.Event{
+			Type:     "activity.created",
+			Source:   ownerID,
+			Severity: sev,
+			Summary:  summary,
+			Detail:   detail,
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Host) handlePluginNotify(w http.ResponseWriter, r *http.Request) {
+	h.handleExtensionNotify(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadPluginPerms)
+}
+
+func (h *Host) handleConnectorNotify(w http.ResponseWriter, r *http.Request) {
+	h.handleExtensionNotify(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadConnectorPerms)
+}
+
+func (h *Host) requireCollectionsPerm(w http.ResponseWriter, ownerID string, loadPerms func(string) ([]string, error)) bool {
+	perms, err := loadPerms(ownerID)
+	if err != nil || !hasPerm(perms, "collections") {
+		httpx.WriteErr(w, http.StatusForbidden, errors.New("missing collections permission"))
+		return false
+	}
+	return true
+}
+
+func (h *Host) handleExtDBQuery(w http.ResponseWriter, r *http.Request, ownerID string, loadPerms func(string) ([]string, error)) {
+	if !h.requireCollectionsPerm(w, ownerID, loadPerms) {
+		return
+	}
+	col := chi.URLParam(r, "collection")
+	items, err := h.Store.QueryModuleRecords(ownerID, col, store.RecordQuery{
+		IdxStr1: r.URL.Query().Get("idx_str_1"),
+		IdxStr2: r.URL.Query().Get("idx_str_2"),
+		Search:  r.URL.Query().Get("q"),
+		OrderBy: r.URL.Query().Get("order_by"),
+	})
+	if err != nil {
+		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "records": items, "total": len(items)})
+}
+
+func (h *Host) handleExtDBGet(w http.ResponseWriter, r *http.Request, ownerID string, loadPerms func(string) ([]string, error)) {
+	if !h.requireCollectionsPerm(w, ownerID, loadPerms) {
+		return
+	}
+	rec, err := h.Store.GetModuleRecord(ownerID, chi.URLParam(r, "collection"), chi.URLParam(r, "recordID"))
+	if errors.Is(err, store.ErrNotFound) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": false, "record": nil})
+		return
+	}
+	if err != nil {
+		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": true, "record": rec})
+}
+
+func (h *Host) handleExtDBPut(w http.ResponseWriter, r *http.Request, ownerID string, loadPerms func(string) ([]string, error)) {
+	if !h.requireCollectionsPerm(w, ownerID, loadPerms) {
+		return
+	}
+	col := chi.URLParam(r, "collection")
+	recID := chi.URLParam(r, "recordID")
+	var in struct {
+		Data       map[string]any    `json:"data"`
+		Body       map[string]any    `json:"body"`
+		Secrets    map[string]string `json:"secrets,omitempty"`
+		IdxStr1    string            `json:"idx_str_1,omitempty"`
+		IdxStr2    string            `json:"idx_str_2,omitempty"`
+		IdxNum1    float64           `json:"idx_num_1,omitempty"`
+		SearchText string            `json:"search_text,omitempty"`
+		LocalOnly  bool              `json:"local_only,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, store.MaxRecordBytes+4096)).Decode(&in); err != nil {
+		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	bodyMap := in.Data
+	if bodyMap == nil {
+		bodyMap = in.Body
+	}
+	rec := store.ModuleRecord{
+		ModuleID:   ownerID,
+		Collection: col,
+		RecordID:   recID,
+		Body:       bodyMap,
+		Secrets:    in.Secrets,
+		IdxStr1:    in.IdxStr1,
+		IdxStr2:    in.IdxStr2,
+		IdxNum1:    in.IdxNum1,
+		SearchText: in.SearchText,
+		LocalOnly:  in.LocalOnly,
+	}
+	if err := h.Store.UpsertModuleRecord(rec, ""); err != nil {
+		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	saved, _ := h.Store.GetModuleRecord(ownerID, col, recID)
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "record": saved})
+}
+
+func (h *Host) handleExtDBDelete(w http.ResponseWriter, r *http.Request, ownerID string, loadPerms func(string) ([]string, error)) {
+	if !h.requireCollectionsPerm(w, ownerID, loadPerms) {
+		return
+	}
+	if err := h.Store.DeleteModuleRecord(ownerID, chi.URLParam(r, "collection"), chi.URLParam(r, "recordID")); err != nil {
+		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (h *Host) handlePluginDBQuery(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBQuery(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadPluginPerms)
+}
+func (h *Host) handlePluginDBGet(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBGet(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadPluginPerms)
+}
+func (h *Host) handlePluginDBPut(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBPut(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadPluginPerms)
+}
+func (h *Host) handlePluginDBDelete(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBDelete(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadPluginPerms)
+}
+func (h *Host) handleConnectorDBQuery(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBQuery(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadConnectorPerms)
+}
+func (h *Host) handleConnectorDBGet(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBGet(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadConnectorPerms)
+}
+func (h *Host) handleConnectorDBPut(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBPut(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadConnectorPerms)
+}
+func (h *Host) handleConnectorDBDelete(w http.ResponseWriter, r *http.Request) {
+	h.handleExtDBDelete(w, r, strings.TrimSpace(chi.URLParam(r, "id")), h.loadConnectorPerms)
 }
 
 func (h *Host) handleListPlugins(w http.ResponseWriter, _ *http.Request) {
@@ -319,9 +592,13 @@ func (h *Host) handleUpsertConnector(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	u, err := url.Parse(strings.TrimSpace(in.BaseURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		httpx.WriteErr(w, http.StatusBadRequest, errors.New("invalid connector base_url"))
+	u, err := h.checkTargetURL(r.Context(), in.BaseURL)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errPrivateNetBlocked) {
+			status = http.StatusForbidden
+		}
+		httpx.WriteErr(w, status, err)
 		return
 	}
 	en := 1
@@ -474,6 +751,9 @@ func (h *Host) loadConnectorMeta(id string) (*connectorMeta, error) {
 }
 
 func (h *Host) doConnectorJSON(ctx context.Context, meta *connectorMeta, method, relPath string, payload []byte) ([]byte, int, error) {
+	if _, err := h.checkTargetURL(ctx, meta.baseURL); err != nil {
+		return nil, 0, err
+	}
 	rel := "/" + strings.TrimPrefix(relPath, "/")
 	req, err := http.NewRequestWithContext(ctx, method, meta.baseURL+rel, bytes.NewReader(payload))
 	if err != nil {
@@ -485,7 +765,30 @@ func (h *Host) doConnectorJSON(ctx context.Context, meta *connectorMeta, method,
 	if meta.authBearer != "" {
 		req.Header.Set("Authorization", "Bearer "+meta.authBearer)
 	}
-	resp, err := h.HTTPClient.Do(req)
+	client := h.HTTPClient
+	if !h.privateNetAllowed() {
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		tr := &http.Transport{
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				ips, err := net.DefaultResolver.LookupIPAddr(dctx, host)
+				if err != nil || len(ips) == 0 {
+					return nil, errors.New("unable to resolve connector address")
+				}
+				for _, ia := range ips {
+					if isDisallowedPrivateIP(ia.IP) {
+						return nil, errPrivateNetBlocked
+					}
+				}
+				return dialer.DialContext(dctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			},
+		}
+		client = &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}

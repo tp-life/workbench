@@ -44,7 +44,7 @@ func (a *kernelRecordAdapter) ExportAll(_ context.Context, includeCreds bool) ([
 		h, _ := synctest.CanonicalHash(full)
 		out = append(out, synctest.Record{
 			EntityType: "record",
-			EntityID:   store.SyncDeterministicUUID5("module-record:" + r.ModuleID + ":" + r.Collection + ":" + r.RecordID),
+			EntityID:   store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.RecordID),
 			Hash:       h,
 			Payload:    raw,
 			FieldHLCs:  full.FieldHLCs,
@@ -136,7 +136,7 @@ func TestKernelVerifyAdapter(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return "record", store.SyncDeterministicUUID5("module-record:demo-mod:items:r1")
+			return "record", store.ModuleRecordSyncID("demo-mod", "items", "r1")
 		},
 		MutateDeviceA: func(t *testing.T) {
 			err := stA.UpsertModuleRecord(store.ModuleRecord{

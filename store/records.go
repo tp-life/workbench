@@ -21,20 +21,21 @@ var (
 )
 
 type ModuleRecord struct {
-	ModuleID   string            `json:"module_id"`
-	Collection string            `json:"collection"`
-	RecordID   string            `json:"record_id"`
-	Body       map[string]any    `json:"body"`
-	Secrets    map[string]string `json:"secrets,omitempty"`
-	SecretsSet []string          `json:"secrets_set,omitempty"`
-	FieldHLCs  map[string]string `json:"field_hlcs,omitempty"`
-	IdxStr1    string            `json:"idx_str_1,omitempty"`
-	IdxStr2    string            `json:"idx_str_2,omitempty"`
-	IdxNum1    float64           `json:"idx_num_1,omitempty"`
-	SearchText string            `json:"search_text,omitempty"`
-	LocalOnly  bool              `json:"local_only,omitempty"`
-	CreatedAt  time.Time         `json:"created_at"`
-	UpdatedAt  time.Time         `json:"updated_at"`
+	ModuleID     string            `json:"module_id"`
+	Collection   string            `json:"collection"`
+	RecordID     string            `json:"record_id"`
+	Body         map[string]any    `json:"body"`
+	Secrets      map[string]string `json:"secrets,omitempty"`
+	ClearSecrets bool              `json:"clear_secrets,omitempty"`
+	SecretsSet   []string          `json:"secrets_set,omitempty"`
+	FieldHLCs    map[string]string `json:"field_hlcs,omitempty"`
+	IdxStr1      string            `json:"idx_str_1,omitempty"`
+	IdxStr2      string            `json:"idx_str_2,omitempty"`
+	IdxNum1      float64           `json:"idx_num_1,omitempty"`
+	SearchText   string            `json:"search_text,omitempty"`
+	LocalOnly    bool              `json:"local_only,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
 type RecordQuery struct {
@@ -66,8 +67,57 @@ type ModuleBlob struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// ModuleRecordSyncID returns the canonical UUIDv5 sync EntityID identical to internal/store.ModuleRecordSyncID.
+func ModuleRecordSyncID(moduleID, collection, recordID string) string {
+	return SyncDeterministicUUID5("module-record", moduleID, collection, recordID)
+}
+
 func canonicalRecordEntityID(moduleID, collection, recordID string) string {
-	return SyncDeterministicUUID5("module-record:" + moduleID + ":" + collection + ":" + recordID)
+	return ModuleRecordSyncID(moduleID, collection, recordID)
+}
+
+func compareHLC(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return -1
+	}
+	if b == "" {
+		return 1
+	}
+	pa := strings.SplitN(a, "-", 3)
+	pb := strings.SplitN(b, "-", 3)
+	if len(pa) >= 2 && len(pb) >= 2 {
+		if len(pa[0]) != len(pb[0]) {
+			if len(pa[0]) < len(pb[0]) {
+				return -1
+			}
+			return 1
+		}
+		if pa[0] != pb[0] {
+			if pa[0] < pb[0] {
+				return -1
+			}
+			return 1
+		}
+		if len(pa[1]) != len(pb[1]) {
+			if len(pa[1]) < len(pb[1]) {
+				return -1
+			}
+			return 1
+		}
+		if pa[1] != pb[1] {
+			if pa[1] < pb[1] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if a < b {
+		return -1
+	}
+	return 1
 }
 
 func normalizeJSONMap(in map[string]any) (string, error) {
@@ -129,11 +179,12 @@ func (s *Store) checkModuleQuota(moduleID, collection, recordID string, localOnl
 		limit = int64(MaxLocalQuotaBytes)
 	}
 	var used int64
-	_ = s.db.QueryRow(`
-		SELECT COALESCE(SUM(LENGTH(body_json) + LENGTH(sealed_secret)), 0)
+	q := fmt.Sprintf(`
+		SELECT COALESCE(SUM(LENGTH(%s) + COALESCE(LENGTH(sealed_secret), 0)), 0)
 		FROM module_records
-		WHERE module_id = ? AND local_only = ? AND NOT (collection = ? AND record_id = ?)
-	`, moduleID, localInt, collection, recordID).Scan(&used)
+		WHERE module_id = ? AND local_only = ? AND NOT (collection = ? AND %s = ?)
+	`, s.recBodyCol, s.recIDCol)
+	_ = s.db.QueryRow(q, moduleID, localInt, collection, recordID).Scan(&used)
 	if used+int64(incomingBytes) > limit {
 		return ErrRecordQuotaExceeded
 	}
@@ -146,8 +197,15 @@ func (s *Store) syncFTSRow(moduleID, collection, recordID, searchText string) {
 	}
 	_, _ = s.db.Exec(`DELETE FROM module_records_fts WHERE module_id = ? AND collection = ? AND record_id = ?`, moduleID, collection, recordID)
 	if strings.TrimSpace(searchText) != "" {
-		_, _ = s.db.Exec(`INSERT INTO module_records_fts(module_id, collection, record_id, search_text) VALUES (?, ?, ?, ?)`, moduleID, collection, recordID, searchText)
+		q := fmt.Sprintf(`INSERT INTO module_records_fts(module_id, collection, record_id, %s) VALUES (?, ?, ?, ?)`, s.ftsBodyCol)
+		_, _ = s.db.Exec(q, moduleID, collection, recordID, searchText)
 	}
+}
+
+func canonicalValueEqual(a, b any) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(ja) == string(jb)
 }
 
 // UpsertModuleRecord writes a local record into module_records, enforces module storage quotas,
@@ -161,8 +219,9 @@ func (s *Store) UpsertModuleRecord(rec ModuleRecord, hlcNow string) error {
 		return err
 	}
 
+	clearSecrets := rec.ClearSecrets || (rec.Secrets != nil && len(rec.Secrets) == 0)
 	sealed := ""
-	if len(rec.Secrets) > 0 && s.cipher != nil {
+	if !clearSecrets && len(rec.Secrets) > 0 && s.cipher != nil {
 		secRaw, err := json.Marshal(rec.Secrets)
 		if err != nil {
 			return err
@@ -187,8 +246,22 @@ func (s *Store) UpsertModuleRecord(rec ModuleRecord, hlcNow string) error {
 	if hlcNow == "" {
 		hlcNow = fmt.Sprintf("%016d-0000-local", time.Now().UTC().UnixMilli())
 	}
-	for k := range rec.Body {
+	for k, nv := range rec.Body {
+		delete(fieldHLCs, "del:"+k)
+		if existing != nil {
+			if ov, existed := existing.Body[k]; existed && canonicalValueEqual(ov, nv) && fieldHLCs[k] != "" {
+				continue
+			}
+		}
 		fieldHLCs[k] = hlcNow
+	}
+	if existing != nil {
+		for oldK := range existing.Body {
+			if _, stillPresent := rec.Body[oldK]; !stillPresent {
+				delete(fieldHLCs, oldK)
+				fieldHLCs["del:"+oldK] = hlcNow
+			}
+		}
 	}
 	fhlcRaw, _ := json.Marshal(fieldHLCs)
 
@@ -198,24 +271,29 @@ func (s *Store) UpsertModuleRecord(rec ModuleRecord, hlcNow string) error {
 	if rec.LocalOnly {
 		localInt = 1
 	}
+	clearSecInt := 0
+	if clearSecrets {
+		clearSecInt = 1
+	}
 
-	_, err = s.db.Exec(`
+	upsertSQL := fmt.Sprintf(`
 		INSERT INTO module_records(
-			module_id, collection, record_id, body_json, sealed_secret, field_hlcs,
+			module_id, collection, %[1]s, %[2]s, sealed_secret, %[3]s,
 			idx_str_1, idx_str_2, idx_num_1, search_text, local_only, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(module_id, collection, record_id) DO UPDATE SET
-			body_json = excluded.body_json,
-			sealed_secret = CASE WHEN excluded.sealed_secret != '' THEN excluded.sealed_secret ELSE module_records.sealed_secret END,
-			field_hlcs = excluded.field_hlcs,
+		ON CONFLICT(module_id, collection, %[1]s) DO UPDATE SET
+			%[2]s = excluded.%[2]s,
+			sealed_secret = CASE WHEN ? != 0 THEN '' WHEN excluded.sealed_secret != '' THEN excluded.sealed_secret ELSE module_records.sealed_secret END,
+			%[3]s = excluded.%[3]s,
 			idx_str_1 = excluded.idx_str_1,
 			idx_str_2 = excluded.idx_str_2,
 			idx_num_1 = excluded.idx_num_1,
 			search_text = excluded.search_text,
 			local_only = excluded.local_only,
 			updated_at = excluded.updated_at
-	`, rec.ModuleID, rec.Collection, rec.RecordID, bodyStr, sealed, string(fhlcRaw),
-		rec.IdxStr1, rec.IdxStr2, rec.IdxNum1, searchText, localInt, now, now)
+	`, s.recIDCol, s.recBodyCol, s.recHLCCol)
+	_, err = s.db.Exec(upsertSQL, rec.ModuleID, rec.Collection, rec.RecordID, bodyStr, sealed, string(fhlcRaw),
+		rec.IdxStr1, rec.IdxStr2, rec.IdxNum1, searchText, localInt, now, now, clearSecInt)
 	if err != nil {
 		return err
 	}
@@ -235,6 +313,9 @@ func (s *Store) UpsertModuleRecord(rec ModuleRecord, hlcNow string) error {
 // calling RecordSyncChange, guaranteeing 0-byte second-sync convergence.
 func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bool) error {
 	existing, _ := s.GetModuleRecord(remote.ModuleID, remote.Collection, remote.RecordID)
+	if existing != nil && existing.LocalOnly {
+		return nil
+	}
 	mergedBody := map[string]any{}
 	mergedHLCs := map[string]string{}
 
@@ -249,10 +330,26 @@ func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bo
 	for k, rv := range remote.Body {
 		rHLC := remote.FieldHLCs[k]
 		lHLC := mergedHLCs[k]
-		if lHLC == "" || rHLC >= lHLC {
+		lDelHLC := mergedHLCs["del:"+k]
+		if (lHLC == "" || compareHLC(rHLC, lHLC) >= 0) && (lDelHLC == "" || compareHLC(rHLC, lDelHLC) >= 0) {
 			mergedBody[k] = rv
+			delete(mergedHLCs, "del:"+k)
 			if rHLC != "" {
 				mergedHLCs[k] = rHLC
+			}
+		}
+	}
+	for fk, delHLC := range remote.FieldHLCs {
+		if !strings.HasPrefix(fk, "del:") || delHLC == "" {
+			continue
+		}
+		fieldKey := strings.TrimPrefix(fk, "del:")
+		lHLC := mergedHLCs[fieldKey]
+		if lHLC == "" || compareHLC(delHLC, lHLC) > 0 {
+			delete(mergedBody, fieldKey)
+			delete(mergedHLCs, fieldKey)
+			if prevDel := mergedHLCs[fk]; prevDel == "" || compareHLC(delHLC, prevDel) > 0 {
+				mergedHLCs[fk] = delHLC
 			}
 		}
 	}
@@ -263,30 +360,36 @@ func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bo
 	}
 	fhlcRaw, _ := json.Marshal(mergedHLCs)
 
+	clearSecInt := 0
 	sealed := ""
-	if includeCredentials && len(remote.Secrets) > 0 && s.cipher != nil {
-		secRaw, _ := json.Marshal(remote.Secrets)
-		sealed, _ = s.cipher.Encrypt(string(secRaw))
+	if includeCredentials {
+		if len(remote.Secrets) == 0 && (remote.ClearSecrets || remote.Secrets != nil) {
+			clearSecInt = 1
+		} else if len(remote.Secrets) > 0 && s.cipher != nil {
+			secRaw, _ := json.Marshal(remote.Secrets)
+			sealed, _ = s.cipher.Encrypt(string(secRaw))
+		}
 	}
 
 	searchText := deriveSearchText(remote.SearchText, mergedBody)
 	now := time.Now().UTC()
-	_, err = s.db.Exec(`
+	applySQL := fmt.Sprintf(`
 		INSERT INTO module_records(
-			module_id, collection, record_id, body_json, sealed_secret, field_hlcs,
+			module_id, collection, %[1]s, %[2]s, sealed_secret, %[3]s,
 			idx_str_1, idx_str_2, idx_num_1, search_text, local_only, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-		ON CONFLICT(module_id, collection, record_id) DO UPDATE SET
-			body_json = excluded.body_json,
-			sealed_secret = CASE WHEN excluded.sealed_secret != '' THEN excluded.sealed_secret ELSE module_records.sealed_secret END,
-			field_hlcs = excluded.field_hlcs,
+		ON CONFLICT(module_id, collection, %[1]s) DO UPDATE SET
+			%[2]s = excluded.%[2]s,
+			sealed_secret = CASE WHEN ? != 0 THEN '' WHEN excluded.sealed_secret != '' THEN excluded.sealed_secret ELSE module_records.sealed_secret END,
+			%[3]s = excluded.%[3]s,
 			idx_str_1 = excluded.idx_str_1,
 			idx_str_2 = excluded.idx_str_2,
 			idx_num_1 = excluded.idx_num_1,
 			search_text = excluded.search_text,
 			updated_at = excluded.updated_at
-	`, remote.ModuleID, remote.Collection, remote.RecordID, bodyStr, sealed, string(fhlcRaw),
-		remote.IdxStr1, remote.IdxStr2, remote.IdxNum1, searchText, now, now)
+	`, s.recIDCol, s.recBodyCol, s.recHLCCol)
+	_, err = s.db.Exec(applySQL, remote.ModuleID, remote.Collection, remote.RecordID, bodyStr, sealed, string(fhlcRaw),
+		remote.IdxStr1, remote.IdxStr2, remote.IdxNum1, searchText, now, now, clearSecInt)
 	if err == nil {
 		s.syncFTSRow(remote.ModuleID, remote.Collection, remote.RecordID, searchText)
 	}
@@ -295,15 +398,17 @@ func (s *Store) SyncApplyModuleRecord(remote ModuleRecord, includeCredentials bo
 
 func (s *Store) GetModuleRecord(moduleID, collection, recordID string) (*ModuleRecord, error) {
 	var rec ModuleRecord
-	var bodyStr, sealed, fhlcStr string
+	var bodyStr, fhlcStr string
+	var sealedBytes []byte
 	var localInt int
-	err := s.db.QueryRow(`
-		SELECT module_id, collection, record_id, body_json, sealed_secret, field_hlcs,
+	q := fmt.Sprintf(`
+		SELECT module_id, collection, %s, %s, COALESCE(sealed_secret, ''), %s,
 		       idx_str_1, idx_str_2, idx_num_1, search_text, local_only, created_at, updated_at
 		FROM module_records
-		WHERE module_id = ? AND collection = ? AND record_id = ?
-	`, moduleID, collection, recordID).Scan(
-		&rec.ModuleID, &rec.Collection, &rec.RecordID, &bodyStr, &sealed, &fhlcStr,
+		WHERE module_id = ? AND collection = ? AND %s = ?
+	`, s.recIDCol, s.recBodyCol, s.recHLCCol, s.recIDCol)
+	err := s.db.QueryRow(q, moduleID, collection, recordID).Scan(
+		&rec.ModuleID, &rec.Collection, &rec.RecordID, &bodyStr, &sealedBytes, &fhlcStr,
 		&rec.IdxStr1, &rec.IdxStr2, &rec.IdxNum1, &rec.SearchText, &localInt, &rec.CreatedAt, &rec.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -315,6 +420,7 @@ func (s *Store) GetModuleRecord(moduleID, collection, recordID string) (*ModuleR
 	rec.LocalOnly = localInt != 0
 	_ = json.Unmarshal([]byte(bodyStr), &rec.Body)
 	_ = json.Unmarshal([]byte(fhlcStr), &rec.FieldHLCs)
+	sealed := string(sealedBytes)
 	if sealed != "" && s.cipher != nil {
 		if plain, err := s.cipher.Decrypt(sealed); err == nil {
 			_ = json.Unmarshal([]byte(plain), &rec.Secrets)
@@ -335,7 +441,8 @@ func (s *Store) DeleteModuleRecord(moduleID, collection, recordID string) error 
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`DELETE FROM module_records WHERE module_id = ? AND collection = ? AND record_id = ?`, moduleID, collection, recordID)
+	q := fmt.Sprintf(`DELETE FROM module_records WHERE module_id = ? AND collection = ? AND %s = ?`, s.recIDCol)
+	_, err = s.db.Exec(q, moduleID, collection, recordID)
 	if err != nil {
 		return err
 	}
@@ -367,11 +474,11 @@ func (s *Store) QueryModuleRecords(moduleID, collection string, q RecordQuery) (
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	query := `
-		SELECT r.module_id, r.collection, r.record_id, r.body_json, r.field_hlcs,
+	query := fmt.Sprintf(`
+		SELECT r.module_id, r.collection, r.%s, r.%s, r.%s,
 		       r.idx_str_1, r.idx_str_2, r.idx_num_1, r.search_text, r.local_only, r.created_at, r.updated_at
 		FROM module_records r
-	`
+	`, s.recIDCol, s.recBodyCol, s.recHLCCol)
 	args := []any{}
 	where := []string{"r.module_id = ?", "r.collection = ?"}
 	args = append(args, moduleID, collection)
@@ -380,12 +487,12 @@ func (s *Store) QueryModuleRecords(moduleID, collection string, q RecordQuery) (
 	if search != "" {
 		ftsExpr := buildFTSPrefixQuery(search)
 		if s.hasFTS5 && ftsExpr != "" {
-			query += ` JOIN module_records_fts f ON f.module_id = r.module_id AND f.collection = r.collection AND f.record_id = r.record_id`
-			where = append(where, `f.search_text MATCH ?`)
+			query += fmt.Sprintf(` JOIN module_records_fts f ON f.module_id = r.module_id AND f.collection = r.collection AND f.record_id = r.%s`, s.recIDCol)
+			where = append(where, fmt.Sprintf(`f.%s MATCH ?`, s.ftsBodyCol))
 			args = append(args, ftsExpr)
 		} else {
 			like := "%" + search + "%"
-			where = append(where, `(r.search_text LIKE ? OR r.body_json LIKE ?)`)
+			where = append(where, fmt.Sprintf(`(r.search_text LIKE ? OR r.%s LIKE ?)`, s.recBodyCol))
 			args = append(args, like, like)
 		}
 	}
@@ -416,7 +523,7 @@ func (s *Store) QueryModuleRecords(moduleID, collection string, q RecordQuery) (
 	case "num1_asc":
 		orderClause = "r.idx_num_1 ASC, r.updated_at DESC"
 	case "id_asc":
-		orderClause = "r.record_id ASC"
+		orderClause = fmt.Sprintf("r.%s ASC", s.recIDCol)
 	}
 
 	query += " WHERE " + strings.Join(where, " AND ") + " ORDER BY " + orderClause + " LIMIT ? OFFSET ?"
@@ -448,13 +555,13 @@ func (s *Store) QueryModuleRecords(moduleID, collection string, q RecordQuery) (
 
 // ListModuleCollectionStats returns per-collection record counts and storage usage (optionally filtered by moduleID).
 func (s *Store) ListModuleCollectionStats(moduleID string) ([]ModuleCollectionStat, error) {
-	q := `
+	q := fmt.Sprintf(`
 		SELECT module_id, collection, COUNT(1),
-		       COALESCE(SUM(CASE WHEN local_only = 0 THEN LENGTH(body_json) + LENGTH(sealed_secret) ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN local_only != 0 THEN LENGTH(body_json) + LENGTH(sealed_secret) ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN local_only = 0 THEN LENGTH(%[1]s) + COALESCE(LENGTH(sealed_secret), 0) ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN local_only != 0 THEN LENGTH(%[1]s) + COALESCE(LENGTH(sealed_secret), 0) ELSE 0 END), 0),
 		       MAX(updated_at)
 		FROM module_records
-	`
+	`, s.recBodyCol)
 	var args []any
 	if strings.TrimSpace(moduleID) != "" {
 		q += ` WHERE module_id = ?`
@@ -492,22 +599,24 @@ func (s *Store) UpsertModuleBlob(b ModuleBlob) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := s.db.Exec(`
-		INSERT INTO module_blobs(sha256, module_id, size_bytes, mime_type, synced, created_at)
+	q := fmt.Sprintf(`
+		INSERT INTO module_blobs(sha256, module_id, %s, %s, synced, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(sha256) DO UPDATE SET
 			synced = CASE WHEN excluded.synced != 0 THEN 1 ELSE module_blobs.synced END
-	`, b.SHA256, b.ModuleID, b.SizeBytes, b.MimeType, syncedInt, now)
+	`, s.blobSizeCol, s.blobMimeCol)
+	_, err := s.db.Exec(q, b.SHA256, b.ModuleID, b.SizeBytes, b.MimeType, syncedInt, now)
 	return err
 }
 
 func (s *Store) GetModuleBlob(sha string) (*ModuleBlob, error) {
 	var b ModuleBlob
 	var syncedInt int
-	err := s.db.QueryRow(`
-		SELECT sha256, module_id, size_bytes, mime_type, synced, created_at
+	q := fmt.Sprintf(`
+		SELECT sha256, module_id, %s, %s, synced, created_at
 		FROM module_blobs WHERE sha256 = ?
-	`, sha).Scan(&b.SHA256, &b.ModuleID, &b.SizeBytes, &b.MimeType, &syncedInt, &b.CreatedAt)
+	`, s.blobSizeCol, s.blobMimeCol)
+	err := s.db.QueryRow(q, sha).Scan(&b.SHA256, &b.ModuleID, &b.SizeBytes, &b.MimeType, &syncedInt, &b.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

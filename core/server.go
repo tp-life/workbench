@@ -65,21 +65,32 @@ type Server struct {
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
+	loginFails   map[string][]time.Time
 	setupToken   string
 	disabledMods map[string]bool
 }
 
+const (
+	loginRateWindow  = 5 * time.Minute
+	loginMaxFailures = 10
+)
+
 func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, ws *workspace.Engine, mods ...module.Module) *Server {
+	ext := extensions.New(st, brk, bus, brand.DataDir)
+	ext.AllowPrivateNet = func() bool {
+		return brand.Profile != "server" || brand.AllowExec
+	}
 	s := &Server{
 		Brand:        brand,
 		Store:        st,
 		Bus:          bus,
 		Broker:       brk,
 		Blobs:        moduledata.New(st, brand.DataDir),
-		Extensions:   extensions.New(st, brk, bus, brand.DataDir),
+		Extensions:   ext,
 		Workspace:    ws,
 		Modules:      mods,
 		sessions:     make(map[string]time.Time),
+		loginFails:   make(map[string][]time.Time),
 		disabledMods: make(map[string]bool),
 	}
 	if raw, ok, _ := st.GetSetting("disabled_modules"); ok && raw != "" {
@@ -303,7 +314,63 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func clientRateKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if strings.TrimSpace(r.RemoteAddr) != "" {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return "local"
+}
+
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func (s *Server) isLoginRateLimited(ip string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := now.Add(-loginRateWindow)
+	prev := s.loginFails[ip]
+	kept := prev[:0]
+	for _, t := range prev {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.loginFails, ip)
+	} else {
+		s.loginFails[ip] = kept
+	}
+	return len(kept) >= loginMaxFailures
+}
+
+func (s *Server) recordLoginFailure(ip string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loginFails[ip] = append(s.loginFails[ip], now)
+}
+
+func (s *Server) clearLoginFailures(ip string) {
+	s.mu.Lock()
+	delete(s.loginFails, ip)
+	s.mu.Unlock()
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	ip := clientRateKey(r)
+	if s.isLoginRateLimited(ip, now) {
+		httpx.WriteErr(w, http.StatusTooManyRequests, errors.New("登录尝试过于频繁，请稍后再试"))
+		return
+	}
+
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -313,27 +380,40 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	pwHash, hasPW, _ := s.Store.GetSetting("panel_password_hash")
 	okLogin := false
+	usedSetupToken := false
 	if hasPW && pwHash != "" {
 		okLogin = bcrypt.CompareHashAndPassword([]byte(pwHash), []byte(body.Password)) == nil
 	} else if s.Brand.RequireAuth {
-		s.mu.RLock()
+		s.mu.Lock()
 		tok := s.setupToken
-		s.mu.RUnlock()
-		okLogin = tok != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Password)), []byte(tok)) == 1
+		if tok != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Password)), []byte(tok)) == 1 {
+			okLogin = true
+			usedSetupToken = true
+			s.setupToken = "" // consume one-time setup token immediately
+		}
+		s.mu.Unlock()
 	} else {
 		okLogin = true
 	}
 	if !okLogin {
+		s.recordLoginFailure(ip, now)
 		httpx.WriteErr(w, http.StatusUnauthorized, errors.New("访问口令不正确"))
 		return
 	}
+	s.clearLoginFailures(ip)
+	_ = usedSetupToken
 
 	raw := make([]byte, 32)
 	_, _ = rand.Read(raw)
 	sid := hex.EncodeToString(raw)
-	exp := time.Now().Add(30 * 24 * time.Hour)
+	exp := now.Add(30 * 24 * time.Hour)
 
 	s.mu.Lock()
+	for k, e := range s.sessions {
+		if !now.Before(e) {
+			delete(s.sessions, k)
+		}
+	}
 	s.sessions[sid] = exp
 	s.mu.Unlock()
 
@@ -346,6 +426,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  exp,
 	})
@@ -367,6 +448,8 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -502,6 +585,23 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// Revoke any unused setup token and invalidate all other active sessions on password change.
+		cookieName := s.Brand.SessionCookie
+		if cookieName == "" {
+			cookieName = "workbench_session"
+		}
+		curSID := ""
+		if c, err := r.Cookie(cookieName); err == nil {
+			curSID = c.Value
+		}
+		s.mu.Lock()
+		s.setupToken = ""
+		for sid := range s.sessions {
+			if sid != curSID {
+				delete(s.sessions, sid)
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	if body.ModuleID != "" && body.ModuleSettings != nil {

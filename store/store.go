@@ -30,12 +30,21 @@ var (
 	ErrNotFound           = errors.New("not_found")
 )
 
-var syncNamespace = uuid.MustParse("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+// SyncNamespaceUUID matches flagship Dashbord's canonical UUIDv5 namespace so natural-key
+// EntityIDs are 100% identical across standalone Workbench apps and flagship Dashbord.
+var SyncNamespaceUUID = uuid.MustParse("7c6b9b42-9c83-4e54-8a11-3d21a8e5f102")
 
 // SyncDeterministicUUID5 produces a canonical natural-key entity ID for sync_outbox / sync_state,
-// guaranteeing AGENTS.md §1.2 Checklist #1 consistency across devices.
-func SyncDeterministicUUID5(naturalKey string) string {
-	return uuid.NewSHA1(syncNamespace, []byte(naturalKey)).String()
+// joining parts with NUL bytes identically to internal/store.SyncDeterministicUUID5.
+func SyncDeterministicUUID5(parts ...string) string {
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		b.WriteString(p)
+	}
+	return uuid.NewSHA1(SyncNamespaceUUID, []byte(b.String())).String()
 }
 
 type WorkbenchLayout struct {
@@ -64,9 +73,15 @@ type ActivityItem struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	cipher  *crypto.Cipher
-	hasFTS5 bool
+	db          *sql.DB
+	cipher      *crypto.Cipher
+	hasFTS5     bool
+	recIDCol    string
+	recBodyCol  string
+	recHLCCol   string
+	ftsBodyCol  string
+	blobSizeCol string
+	blobMimeCol string
 }
 
 func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
@@ -80,7 +95,16 @@ func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 
-	st := &Store{db: db, cipher: cipher}
+	st := &Store{
+		db:          db,
+		cipher:      cipher,
+		recIDCol:    "record_id",
+		recBodyCol:  "body_json",
+		recHLCCol:   "field_hlcs",
+		ftsBodyCol:  "search_text",
+		blobSizeCol: "size_bytes",
+		blobMimeCol: "mime_type",
+	}
 	if err := st.migrateKernel(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -92,14 +116,38 @@ func (s *Store) DB() *sql.DB            { return s.db }
 func (s *Store) Cipher() *crypto.Cipher { return s.cipher }
 func (s *Store) Close() error           { return s.db.Close() }
 
+func (s *Store) tableColumns(table string) map[string]bool {
+	cols := map[string]bool{}
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err == nil {
+			cols[name] = true
+		}
+	}
+	return cols
+}
+
+func (s *Store) isLegacyDashbordDB() bool {
+	var cnt int
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name IN ('notes', 'kv', 'todos', 'projects')`).Scan(&cnt)
+	return cnt > 0
+}
+
 func (s *Store) migrateKernel() error {
 	var uv int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
 		return fmt.Errorf("read PRAGMA user_version: %w", err)
 	}
-	// Legacy flagship dashbord.db compatibility: user_version == 21 is accepted when explicitly
-	// opened in legacy upgrade mode, otherwise fresh/kernel DBs check against KernelSchemaVersion.
-	if uv > KernelSchemaVersion && uv != 21 {
+	// Legacy flagship dashbord.db compatibility: Dashbord tracks its own monolithic schema version
+	// (e.g. 21..30) in PRAGMA user_version alongside legacy tables (`notes`, `kv`, `todos`, `projects`).
+	if uv > KernelSchemaVersion && !(uv <= 30 && s.isLegacyDashbordDB()) {
 		return fmt.Errorf("%w (db=%d, supported=%d)", ErrSchemaTooNew, uv, KernelSchemaVersion)
 	}
 
@@ -255,9 +303,33 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 	if _, err := s.db.Exec(kernelDDL); err != nil {
 		return fmt.Errorf("migrate kernel tables: %w", err)
 	}
+
+	// Detect existing Dashbord flagship column names if opened against an upgraded dashbord.db.
+	recCols := s.tableColumns("module_records")
+	if recCols["id"] && !recCols["record_id"] {
+		s.recIDCol = "id"
+	}
+	if recCols["data_json"] && !recCols["body_json"] {
+		s.recBodyCol = "data_json"
+	}
+	if recCols["field_hlcs_json"] && !recCols["field_hlcs"] {
+		s.recHLCCol = "field_hlcs_json"
+	}
+	blobCols := s.tableColumns("module_blobs")
+	if blobCols["size"] && !blobCols["size_bytes"] {
+		s.blobSizeCol = "size"
+	}
+	if blobCols["mime"] && !blobCols["mime_type"] {
+		s.blobMimeCol = "mime"
+	}
+
 	// Idempotent column & FTS5 upgrade for existing v1 databases.
 	_, _ = s.db.Exec(`ALTER TABLE module_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''`)
-	if _, ftsErr := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`); ftsErr == nil {
+	ftsCols := s.tableColumns("module_records_fts")
+	if ftsCols["search_body"] && !ftsCols["search_text"] {
+		s.ftsBodyCol = "search_body"
+		s.hasFTS5 = true
+	} else if _, ftsErr := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`); ftsErr == nil {
 		s.hasFTS5 = true
 	}
 	if uv < KernelSchemaVersion {
@@ -433,7 +505,7 @@ func (s *Store) PutSetting(key, value string, syncable bool) error {
 		return err
 	}
 	if syncable {
-		return s.RecordSyncChange("preferences", "setting", SyncDeterministicUUID5("pref:"+key), false)
+		return s.RecordSyncChange("preferences", "setting", SyncDeterministicUUID5("pref", key), false)
 	}
 	return nil
 }
