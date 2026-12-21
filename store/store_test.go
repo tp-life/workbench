@@ -258,4 +258,57 @@ func TestWrapStoreCacheDBBeforeMigrateAndLegacySettings(t *testing.T) {
 	if uv != 24 {
 		t.Fatalf("expected PRAGMA user_version to stay 24, got %d", uv)
 	}
+	if has, err := wrapped.HasSetting("schedule_settings"); err != nil || !has {
+		t.Fatalf("expected HasSetting=true, got %v err=%v", has, err)
+	}
+	if has, err := wrapped.HasSetting("missing_key"); err != nil || has {
+		t.Fatalf("expected HasSetting=false for missing_key, got %v err=%v", has, err)
+	}
+}
+
+func TestSyncStateAndConflictOriginHelpers(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "sync.db"), nil)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	got, err := st.GetSyncState("demo", "item", "e1")
+	if err != nil || got != nil {
+		t.Fatalf("expected nil sync_state, got %+v err=%v", got, err)
+	}
+	if err := st.UpsertSyncState(SyncState{
+		Module:     "demo",
+		EntityType: "item",
+		EntityID:   "e1",
+		BaseHash:   "h1",
+		BaseHLC:    "100-0-devA",
+		FieldHLCs:  map[string]string{"title": "100-0-devA"},
+		LocalDirty: false,
+		LocalHLC:   "100-0-devA",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	st.BackfillSyncFieldHLCs(SyncState{
+		Module:     "demo",
+		EntityType: "item",
+		EntityID:   "e1",
+		BaseHash:   "h1",
+		BaseHLC:    "100-0-devA",
+		FieldHLCs:  map[string]string{"title": "100-0-devA", "body": "100-0-devA"},
+	})
+	list, err := st.ListSyncStates("demo")
+	if err != nil || len(list) != 1 || list[0].FieldHLCs["body"] != "100-0-devA" {
+		t.Fatalf("ListSyncStates mismatch: %+v err=%v", list, err)
+	}
+
+	_, err = st.DB().Exec(`INSERT INTO sync_conflicts(id, module, entity_type, entity_id, copy_id, local_json, remote_json, created_at)
+		VALUES ('c1', 'demo', 'item', 'orig-1', 'copy-1', '{}', '{}', CURRENT_TIMESTAMP)`)
+	if err != nil {
+		t.Fatalf("insert conflict: %v", err)
+	}
+	orig, err := st.FindSyncConflictOrigin("demo", "item", "copy-1")
+	if err != nil || orig != "orig-1" {
+		t.Fatalf("FindSyncConflictOrigin: got %q err=%v", orig, err)
+	}
 }

@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
     base_hash   TEXT NOT NULL DEFAULT '',
     field_hlcs  TEXT NOT NULL DEFAULT '{}',
     local_dirty INTEGER NOT NULL DEFAULT 0,
+    local_hlc   TEXT NOT NULL DEFAULT '',
     deleted     INTEGER NOT NULL DEFAULT 0,
     updated_at  DATETIME NOT NULL,
     PRIMARY KEY (module, entity_type, entity_id)
@@ -308,6 +309,7 @@ CREATE TABLE IF NOT EXISTS sync_conflicts (
     module      TEXT NOT NULL,
     entity_type TEXT NOT NULL,
     entity_id   TEXT NOT NULL,
+    copy_id     TEXT NOT NULL DEFAULT '',
     local_json  TEXT NOT NULL,
     remote_json TEXT NOT NULL,
     created_at  DATETIME NOT NULL,
@@ -416,6 +418,8 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 
 	// Idempotent column & FTS5 upgrade for existing v1 databases.
 	_, _ = s.db.Exec(`ALTER TABLE module_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sync_state ADD COLUMN local_hlc TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sync_conflicts ADD COLUMN copy_id TEXT NOT NULL DEFAULT ''`)
 	ftsCols := s.tableColumns("module_records_fts")
 	if ftsCols["search_body"] && !ftsCols["search_text"] {
 		s.ftsBodyCol = "search_body"
@@ -735,6 +739,118 @@ func (s *Store) SyncPutSealedSetting(key, plaintext string) error {
 		ON CONFLICT(key) DO UPDATE SET value = '', sealed = excluded.sealed, updated_at = excluded.updated_at
 	`, key, sealedVal, now)
 	return err
+}
+
+// HasSetting reports whether app_settings contains a row for key (regardless of whether its value
+// is empty or encrypted).
+func (s *Store) HasSetting(key string) (bool, error) {
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM app_settings WHERE key = ? LIMIT 1`, key).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// GetSyncState returns the per-entity sync baseline or (nil, nil) if not yet recorded.
+func (s *Store) GetSyncState(module, entityType, entityID string) (*SyncState, error) {
+	var st SyncState
+	var fieldJSON string
+	var dirty, del int
+	err := s.db.QueryRow(`SELECT module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at
+		FROM sync_state WHERE module=? AND entity_type=? AND entity_id=?`, module, entityType, entityID).
+		Scan(&st.Module, &st.EntityType, &st.EntityID, &st.BaseHash, &st.BaseHLC, &fieldJSON, &dirty, &st.LocalHLC, &del, &st.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	st.LocalDirty = dirty != 0
+	st.Deleted = del != 0
+	st.FieldHLCs = map[string]string{}
+	if fieldJSON != "" {
+		_ = json.Unmarshal([]byte(fieldJSON), &st.FieldHLCs)
+	}
+	return &st, nil
+}
+
+// ListSyncStates returns all sync_state entries recorded for a module.
+func (s *Store) ListSyncStates(module string) ([]SyncState, error) {
+	rows, err := s.db.Query(`SELECT module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at
+		FROM sync_state WHERE module=?`, module)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncState
+	for rows.Next() {
+		var st SyncState
+		var fieldJSON string
+		var dirty, del int
+		if err := rows.Scan(&st.Module, &st.EntityType, &st.EntityID, &st.BaseHash, &st.BaseHLC, &fieldJSON, &dirty, &st.LocalHLC, &del, &st.UpdatedAt); err != nil {
+			return nil, err
+		}
+		st.LocalDirty = dirty != 0
+		st.Deleted = del != 0
+		st.FieldHLCs = map[string]string{}
+		if fieldJSON != "" {
+			_ = json.Unmarshal([]byte(fieldJSON), &st.FieldHLCs)
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// UpsertSyncState saves or updates one entity's baseline sync_state row.
+func (s *Store) UpsertSyncState(st SyncState) error {
+	if st.FieldHLCs == nil {
+		st.FieldHLCs = map[string]string{}
+	}
+	rawFields, _ := json.Marshal(st.FieldHLCs)
+	now := time.Now().UTC()
+	dirtyInt := 0
+	if st.LocalDirty {
+		dirtyInt = 1
+	}
+	delInt := 0
+	if st.Deleted {
+		delInt = 1
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO sync_state (module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
+			base_hash=excluded.base_hash,
+			base_hlc=excluded.base_hlc,
+			field_hlcs=excluded.field_hlcs,
+			local_dirty=excluded.local_dirty,
+			local_hlc=excluded.local_hlc,
+			deleted=excluded.deleted,
+			updated_at=excluded.updated_at
+	`, st.Module, st.EntityType, st.EntityID, st.BaseHash, st.BaseHLC, string(rawFields), dirtyInt, st.LocalHLC, delInt, now)
+	return err
+}
+
+// BackfillSyncFieldHLCs atomically persists baseline field_hlcs only while the row still matches
+// the observed clean base_hash/base_hlc (preventing races with concurrent local writes).
+func (s *Store) BackfillSyncFieldHLCs(st SyncState) {
+	raw, err := json.Marshal(st.FieldHLCs)
+	if err != nil {
+		return
+	}
+	_, _ = s.db.Exec(`UPDATE sync_state SET field_hlcs=? WHERE module=? AND entity_type=? AND entity_id=? AND base_hash=? AND base_hlc=? AND local_dirty=0`,
+		string(raw), st.Module, st.EntityType, st.EntityID, st.BaseHash, st.BaseHLC)
+}
+
+// FindSyncConflictOrigin looks up the original entity_id for a materialized conflict copy_id.
+func (s *Store) FindSyncConflictOrigin(module, entityType, copyID string) (string, error) {
+	var orig string
+	err := s.db.QueryRow(`SELECT entity_id FROM sync_conflicts WHERE module=? AND entity_type=? AND copy_id=? LIMIT 1`, module, entityType, copyID).Scan(&orig)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return orig, err
 }
 
 func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {

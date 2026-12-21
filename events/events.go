@@ -39,6 +39,43 @@ type Link struct {
 	Ref    string `json:"ref,omitempty"`
 }
 
+// Task describes a background task lifecycle event for the task tray. It never carries logs or credentials.
+type Task struct {
+	ID         string     `json:"id"`
+	Kind       string     `json:"kind"`   // generic background task category (e.g. clone, build, script, sync)
+	Module     string     `json:"module"` // module that owns the task
+	Title      string     `json:"title"`
+	Status     string     `json:"status"` // running | success | error | cancelled
+	Stage      string     `json:"stage,omitempty"`
+	Message    string     `json:"message,omitempty"`
+	Link       *Link      `json:"link,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+// TaskEvent builds the standardized event for a background task lifecycle transition.
+func TaskEvent(t Task, started bool) Event {
+	ev := Event{Source: t.Module, Payload: t, Link: t.Link}
+	switch {
+	case started:
+		ev.Type, ev.Severity, ev.Summary = TypeTaskStarted, SeverityInfo, t.Title+" 已开始"
+	case t.Status == "running":
+		ev.Type, ev.Severity, ev.Summary = TypeTaskProgress, SeverityInfo, t.Title
+	default:
+		ev.Type = TypeTaskFinished
+		switch t.Status {
+		case "success":
+			ev.Severity, ev.Summary = SeverityOK, t.Title+" 已完成"
+		case "cancelled":
+			ev.Severity, ev.Summary = SeverityWarn, t.Title+" 已中止"
+		default:
+			ev.Severity, ev.Summary = SeverityError, t.Title+" 失败"
+		}
+		ev.Detail = t.Message
+	}
+	return ev
+}
+
 type Event struct {
 	Seq      int64     `json:"seq,omitempty"`
 	Type     string    `json:"type"`
