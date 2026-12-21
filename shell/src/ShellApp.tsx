@@ -7,7 +7,6 @@ import {
   Bookmark,
   Boxes,
   CalendarDays,
-  Columns2,
   Command,
   Compass,
   Eye,
@@ -17,7 +16,6 @@ import {
   Layers,
   Lock,
   LogOut,
-  Maximize2,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -653,12 +651,15 @@ function ShellInner({
     void saveLayout({ ...layout, side: Array.from(sideSet) })
   }
 
-  const cycleBlockSpan = (blockId: string) => {
-    const meta = blockMetaMap.get(blockId)
-    const current = layout.spans?.[blockId] || meta?.default_span || 6
-    const steps = [4, 6, 8, 12]
-    const idx = steps.indexOf(current)
-    const nextSpan = steps[(idx + 1) % steps.length]
+  const SPAN_OPTIONS: { value: 3 | 4 | 6 | 8 | 12; label: string }[] = [
+    { value: 3, label: '1/4' },
+    { value: 4, label: '1/3' },
+    { value: 6, label: '1/2' },
+    { value: 8, label: '2/3' },
+    { value: 12, label: '整行' },
+  ]
+
+  const setBlockSpan = (blockId: string, nextSpan: 3 | 4 | 6 | 8 | 12) => {
     void saveLayout({ ...layout, spans: { ...(layout.spans || {}), [blockId]: nextSpan } })
   }
 
@@ -1045,7 +1046,7 @@ function ShellInner({
                   }}
                 >
                   <div style={{ fontSize: 13 }}>
-                    <strong>声明式首页编排模式：</strong>可拖拽卡片换位、拖入/移出右侧栏、切换宽度（4/6/8/12列）或显隐状态，停用模块重新开启后会自动恢复原位。
+                    <strong>声明式首页编排模式：</strong>可拖拽卡片换位、拖入/移出右侧栏、切换宽度（1/4 · 1/3 · 1/2 · 2/3 · 整行）或显隐状态，停用模块重新开启后会自动恢复原位。
                   </div>
                   {(layout.hidden || []).length > 0 && (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -1112,17 +1113,23 @@ function ShellInner({
                         }
                       }}
                       style={{
-                        gridColumn: inSide ? undefined : `span ${Math.min(12, Math.max(4, span))}`,
+                        gridColumn: inSide ? undefined : `span ${Math.min(12, Math.max(3, span))} / span ${Math.min(12, Math.max(3, span))}`,
+                        minWidth: 0,
                         opacity: isDragging ? 0.45 : 1,
                         transition: 'opacity 120ms ease',
                       }}
                     >
                       {editingHome && (
                         <div
+                          draggable={false}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
                           style={{
                             display: 'flex',
+                            flexWrap: 'wrap',
                             alignItems: 'center',
                             justifyContent: 'space-between',
+                            gap: 6,
                             padding: '6px 10px',
                             marginBottom: 6,
                             borderRadius: 'var(--radius-md)',
@@ -1132,11 +1139,13 @@ function ShellInner({
                             cursor: 'grab',
                           }}
                         >
-                          <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                            <GripVertical size={13} style={{ color: 'var(--color-muted)' }} />
-                            {meta?.title || blockId}
+                          <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                            <GripVertical size={13} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {meta?.title || blockId}
+                            </span>
                           </span>
-                          <div style={{ display: 'flex', gap: 4 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
                             <button
                               type="button"
                               className="ui-btn ui-btn-ghost"
@@ -1156,16 +1165,45 @@ function ShellInner({
                               <ArrowDown size={13} />
                             </button>
                             {!inSide && (
-                              <button
-                                type="button"
-                                className="ui-btn ui-btn-ghost"
-                                style={{ height: 26, padding: '0 6px' }}
-                                onClick={() => cycleBlockSpan(blockId)}
-                                title="切换列宽（4/6/8/12列）"
+                              <div
+                                role="group"
+                                aria-label={`${meta?.title || blockId} 宽度`}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 2,
+                                  padding: 2,
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'var(--color-surface-sunken)',
+                                  border: '1px solid var(--color-hairline)',
+                                }}
                               >
-                                {span >= 12 ? <Columns2 size={13} /> : <Maximize2 size={13} />}
-                                <span className="font-mono">{span}列</span>
-                              </button>
+                                {SPAN_OPTIONS.map((opt) => {
+                                  const activeSpan = span === opt.value
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      onClick={() => setBlockSpan(blockId, opt.value)}
+                                      title={`占主区宽度：${opt.label}（${opt.value}/12 列）`}
+                                      style={{
+                                        height: 22,
+                                        padding: '0 6px',
+                                        border: 'none',
+                                        borderRadius: 4,
+                                        fontSize: 11,
+                                        fontFamily: 'var(--font-mono)',
+                                        fontWeight: activeSpan ? 600 : 400,
+                                        cursor: 'pointer',
+                                        background: activeSpan ? 'var(--color-primary)' : 'transparent',
+                                        color: activeSpan ? '#fff' : 'var(--color-muted)',
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  )
+                                })}
+                              </div>
                             )}
                             {isWide && (
                               <button
