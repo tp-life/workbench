@@ -1,0 +1,6 @@
+packages:
+  - "ui"
+  - "sdk"
+  - "shell"
+  - "../modules/*/web"
+  - "../examples/*/web"
