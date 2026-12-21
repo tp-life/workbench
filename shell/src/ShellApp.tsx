@@ -49,6 +49,7 @@ import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
 import { SyncSettingsPane } from './SyncSettingsPane'
+import { applyThemeToDom } from './theme'
 
 interface BackendSettingField {
   key: string
@@ -2039,7 +2040,7 @@ export function WorkbenchRoot({
     const apply = () => {
       const next = themeMode === 'system' ? (mq?.matches ? 'dark' : 'light') : themeMode
       setResolvedTheme(next)
-      document.documentElement.dataset.theme = next
+      applyThemeToDom(next)
     }
     apply()
     mq?.addEventListener?.('change', apply)

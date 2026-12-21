@@ -2,6 +2,20 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState, type ReactN
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Loader2, MoreHorizontal, Search, X, type LucideIcon } from 'lucide-react'
 import type { Tone as SdkTone } from '@workbench/sdk'
+import { usePresence } from './motion'
+
+export {
+  ENTER_X,
+  ENTER_Y,
+  EXIT_MS,
+  SPRING_EASE,
+  SPRING_SNAPPY_EASE,
+  useEnterOnChange,
+  useFlip,
+  useLatest,
+  usePresence,
+  useSlidingIndicator,
+} from './motion'
 
 export type UIKitTone = SdkTone | 'neutral'
 
@@ -53,20 +67,7 @@ const CARD_HEAD: Record<'ok' | 'warn' | 'error' | 'info' | 'neutral', string> = 
   neutral: 'border-hairline-soft',
 }
 
-// ---------------- Motion & Escape Hooks ----------------
-
-export function usePresence(open: boolean, exitMs = 150): { mounted: boolean; state: 'open' | 'closed' } {
-  const [mounted, setMounted] = useState(open)
-  useEffect(() => {
-    if (open) {
-      setMounted(true)
-      return
-    }
-    const t = window.setTimeout(() => setMounted(false), exitMs)
-    return () => window.clearTimeout(t)
-  }, [open, exitMs])
-  return { mounted: open || mounted, state: open ? 'open' : 'closed' }
-}
+// ---------------- Escape Hook ----------------
 
 export function useEscape(active: boolean, onEscape: () => void) {
   const ref = useRef(onEscape)

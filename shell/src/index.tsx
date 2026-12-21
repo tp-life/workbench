@@ -12,6 +12,16 @@ export { SlotActionBar, SlotCardHost } from './SlotHost'
 export { CapabilityBusPanel } from './CapabilityBusPanel'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
+export {
+  applyThemeToDom,
+  getSystemTheme,
+  resolveTheme,
+  useThemeController,
+  type ResolvedTheme,
+  type ThemePreference,
+} from './theme'
+export { isPageHidden, setDesktopHidden, subscribePageVisibility, usePageVisible } from './visibility'
+export { isMac, modKey } from './platform'
 
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]
