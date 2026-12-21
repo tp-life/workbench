@@ -19,10 +19,11 @@ const (
 var ErrLocked = errors.New("datadir: directory is already locked by another running instance")
 
 type Holder struct {
-	AppID   string `json:"app_id,omitempty"`
-	PID     int    `json:"pid"`
-	Addr    string `json:"addr"`
-	Version string `json:"version,omitempty"`
+	AppID       string `json:"app_id,omitempty"`
+	PID         int    `json:"pid"`
+	Addr        string `json:"addr"`
+	ConsoleAddr string `json:"console_addr,omitempty"`
+	Version     string `json:"version,omitempty"`
 }
 
 type Lock struct {
