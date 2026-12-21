@@ -73,8 +73,15 @@ type ActivityItem struct {
 }
 
 type Store struct {
-	db          *sql.DB
-	cipher      *crypto.Cipher
+	db              *sql.DB
+	cacheDB         *sql.DB
+	cipher          *crypto.Cipher
+	borrowed        bool
+	skipKernelUV    bool
+	settingsEncOnly bool
+	syncHook        func(mod, entityType, entityID string, deleted bool) error
+	beforeMigrate   func(moduleID string, db *sql.DB) error
+
 	hasFTS5     bool
 	recIDCol    string
 	recBodyCol  string
@@ -82,6 +89,61 @@ type Store struct {
 	ftsBodyCol  string
 	blobSizeCol string
 	blobMimeCol string
+}
+
+// WrapOption configures a Store created via Wrap over a host-owned SQLite connection.
+type WrapOption func(*Store)
+
+// WithCacheDB attaches an optional non-synced cache database (e.g. flagship cache.db).
+// Modules calling CacheDB() receive this handle when set, or fall back to the main DB.
+func WithCacheDB(db *sql.DB) WrapOption {
+	return func(s *Store) { s.cacheDB = db }
+}
+
+// WithSyncHook delegates RecordSyncChange to a host-provided hook (e.g. internal/store.Store)
+// so wrapped modules share the host's sync outbox writer and live-sync wakeups.
+func WithSyncHook(fn func(mod, entityType, entityID string, deleted bool) error) WrapOption {
+	return func(s *Store) { s.syncHook = fn }
+}
+
+// WithBeforeMigrate registers a hook executed right before MigrateModule inspects or runs
+// migrations for moduleID (used to migrate legacy monolithic tables into <module_id>_* namespaces).
+func WithBeforeMigrate(fn func(moduleID string, db *sql.DB) error) WrapOption {
+	return func(s *Store) { s.beforeMigrate = fn }
+}
+
+// WithSkipKernelUserVersion prevents migrateKernel from validating or modifying PRAGMA user_version
+// when wrapping a host-managed legacy SQLite database.
+func WithSkipKernelUserVersion() WrapOption {
+	return func(s *Store) { s.skipKernelUV = true }
+}
+
+// Wrap builds a Workbench Store over an existing host-owned *sql.DB without opening a second
+// SQLite connection. Closing a wrapped Store does NOT close the underlying *sql.DB.
+func Wrap(db *sql.DB, cipher *crypto.Cipher, opts ...WrapOption) (*Store, error) {
+	if db == nil {
+		return nil, errors.New("workbench/store: nil db")
+	}
+	st := &Store{
+		db:          db,
+		cipher:      cipher,
+		borrowed:    true,
+		recIDCol:    "record_id",
+		recBodyCol:  "body_json",
+		recHLCCol:   "field_hlcs",
+		ftsBodyCol:  "search_text",
+		blobSizeCol: "size_bytes",
+		blobMimeCol: "mime_type",
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(st)
+		}
+	}
+	if err := st.migrateKernel(); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
 
 func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
@@ -112,9 +174,32 @@ func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
 	return st, nil
 }
 
-func (s *Store) DB() *sql.DB            { return s.db }
+func (s *Store) DB() *sql.DB { return s.db }
+
+// CacheDB returns the host's non-synced cache database if configured, falling back to the main DB.
+func (s *Store) CacheDB() *sql.DB {
+	if s.cacheDB != nil {
+		return s.cacheDB
+	}
+	return s.db
+}
+
 func (s *Store) Cipher() *crypto.Cipher { return s.cipher }
-func (s *Store) Close() error           { return s.db.Close() }
+
+func (s *Store) SetBeforeMigrate(fn func(moduleID string, db *sql.DB) error) {
+	s.beforeMigrate = fn
+}
+
+func (s *Store) SetSyncHook(fn func(mod, entityType, entityID string, deleted bool) error) {
+	s.syncHook = fn
+}
+
+func (s *Store) Close() error {
+	if s.borrowed || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
 
 func (s *Store) tableColumns(table string) map[string]bool {
 	cols := map[string]bool{}
@@ -142,13 +227,15 @@ func (s *Store) isLegacyDashbordDB() bool {
 
 func (s *Store) migrateKernel() error {
 	var uv int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
-		return fmt.Errorf("read PRAGMA user_version: %w", err)
-	}
-	// Legacy flagship dashbord.db compatibility: Dashbord tracks its own monolithic schema version
-	// (e.g. 21..30) in PRAGMA user_version alongside legacy tables (`notes`, `kv`, `todos`, `projects`).
-	if uv > KernelSchemaVersion && !(uv <= 30 && s.isLegacyDashbordDB()) {
-		return fmt.Errorf("%w (db=%d, supported=%d)", ErrSchemaTooNew, uv, KernelSchemaVersion)
+	if !s.skipKernelUV {
+		if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
+			return fmt.Errorf("read PRAGMA user_version: %w", err)
+		}
+		// Legacy flagship dashbord.db compatibility: Dashbord tracks its own monolithic schema version
+		// in PRAGMA user_version alongside legacy tables (`notes`, `kv`, `todos`, `projects`).
+		if uv > KernelSchemaVersion && !s.isLegacyDashbordDB() {
+			return fmt.Errorf("%w (db=%d, supported=%d)", ErrSchemaTooNew, uv, KernelSchemaVersion)
+		}
 	}
 
 	const kernelDDL = `
@@ -305,6 +392,10 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 	}
 
 	// Detect existing Dashbord flagship column names if opened against an upgraded dashbord.db.
+	setCols := s.tableColumns("app_settings")
+	if setCols["value_enc"] && !setCols["value"] {
+		s.settingsEncOnly = true
+	}
 	recCols := s.tableColumns("module_records")
 	if recCols["id"] && !recCols["record_id"] {
 		s.recIDCol = "id"
@@ -332,7 +423,7 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 	} else if _, ftsErr := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`); ftsErr == nil {
 		s.hasFTS5 = true
 	}
-	if uv < KernelSchemaVersion {
+	if !s.skipKernelUV && uv < KernelSchemaVersion {
 		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, KernelSchemaVersion)); err != nil {
 			return fmt.Errorf("set kernel user_version: %w", err)
 		}
@@ -343,6 +434,11 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 // MigrateModule applies pending migrations for a module and enforces per-module downgrade safety
 // and "<module_id>_" table namespace isolation.
 func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) error {
+	if s.beforeMigrate != nil {
+		if err := s.beforeMigrate(moduleID, s.db); err != nil {
+			return fmt.Errorf("beforeMigrate(%s): %w", moduleID, err)
+		}
+	}
 	if len(migrations) == 0 {
 		return nil
 	}
@@ -449,6 +545,9 @@ func (s *Store) listUserTables() (map[string]bool, error) {
 // RecordSyncChange queues an outbox entry and marks sync_state dirty (AGENTS.md §1.2 #1).
 // Never call this from SyncApply* replay methods.
 func (s *Store) RecordSyncChange(mod, entityType, entityID string, deleted bool) error {
+	if s.syncHook != nil {
+		return s.syncHook(mod, entityType, entityID, deleted)
+	}
 	now := time.Now().UTC()
 	delInt := 0
 	if deleted {
@@ -484,9 +583,29 @@ func (s *Store) RecordSyncChange(mod, entityType, entityID string, deleted bool)
 	return tx.Commit()
 }
 
+// PendingOutboxCount returns the number of queued sync_outbox rows for module (implements synctest.OutboxInspector).
+func (s *Store) PendingOutboxCount(module string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(1) FROM sync_outbox WHERE module = ?`, module).Scan(&n)
+	return n, err
+}
+
+// ClearOutbox removes all queued sync_outbox entries for module (or all modules when empty).
+func (s *Store) ClearOutbox(module string) error {
+	if module == "" {
+		_, err := s.db.Exec(`DELETE FROM sync_outbox`)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM sync_outbox WHERE module = ?`, module)
+	return err
+}
+
 // ---------------- Settings, Auth & Layout Helpers ----------------
 
 func (s *Store) GetSetting(key string) (string, bool, error) {
+	if s.settingsEncOnly {
+		return s.GetSealedSetting(key)
+	}
 	var val string
 	err := s.db.QueryRow(`SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -496,18 +615,126 @@ func (s *Store) GetSetting(key string) (string, bool, error) {
 }
 
 func (s *Store) PutSetting(key, value string, syncable bool) error {
-	now := time.Now().UTC()
-	_, err := s.db.Exec(`
-		INSERT INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-	`, key, value, now)
-	if err != nil {
+	if err := s.SyncPutSetting(key, value); err != nil {
 		return err
 	}
 	if syncable {
 		return s.RecordSyncChange("preferences", "setting", SyncDeterministicUUID5("pref", key), false)
 	}
 	return nil
+}
+
+// SyncPutSetting writes app_settings[key] without emitting to sync_outbox.
+func (s *Store) SyncPutSetting(key, value string) error {
+	if s.settingsEncOnly {
+		return s.SyncPutSealedSetting(key, value)
+	}
+	now := time.Now().UTC()
+	_, err := s.db.Exec(`
+		INSERT INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, key, value, now)
+	return err
+}
+
+// PutPrefSetting writes a preference setting (encrypted when running on flagship Dashbord's
+// value_enc table) and emits a preferences ("pref", key) outbox entry matching flagship wire format.
+func (s *Store) PutPrefSetting(key, value string, sealed bool) error {
+	if sealed {
+		if err := s.SyncPutSealedSetting(key, value); err != nil {
+			return err
+		}
+	} else {
+		if err := s.SyncPutSetting(key, value); err != nil {
+			return err
+		}
+	}
+	return s.RecordSyncChange("preferences", "pref", key, false)
+}
+
+// GetSealedSetting reads and decrypts an encrypted setting from app_settings.
+// On standalone Workbench DBs it reads the `sealed` column (falling back to `value`);
+// on flagship Dashbord DBs it reads `value_enc`.
+func (s *Store) GetSealedSetting(key string) (string, bool, error) {
+	if s.settingsEncOnly {
+		var enc string
+		err := s.db.QueryRow(`SELECT value_enc FROM app_settings WHERE key = ?`, key).Scan(&enc)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if enc == "" || s.cipher == nil {
+			return enc, true, nil
+		}
+		plain, err := s.cipher.Decrypt(enc)
+		if err != nil {
+			return "", false, err
+		}
+		return plain, true, nil
+	}
+	var val string
+	var sealed []byte
+	err := s.db.QueryRow(`SELECT value, sealed FROM app_settings WHERE key = ?`, key).Scan(&val, &sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if len(sealed) > 0 {
+		enc := string(sealed)
+		if s.cipher == nil {
+			return enc, true, nil
+		}
+		plain, err := s.cipher.Decrypt(enc)
+		if err != nil {
+			return "", false, err
+		}
+		return plain, true, nil
+	}
+	return val, true, nil
+}
+
+// PutSealedSetting encrypts plaintext with s.cipher and stores it in app_settings.
+func (s *Store) PutSealedSetting(key, plaintext string, syncable bool) error {
+	if err := s.SyncPutSealedSetting(key, plaintext); err != nil {
+		return err
+	}
+	if syncable {
+		return s.RecordSyncChange("preferences", "setting", SyncDeterministicUUID5("pref", key), false)
+	}
+	return nil
+}
+
+// SyncPutSealedSetting encrypts plaintext and writes app_settings[key] without emitting to sync_outbox.
+func (s *Store) SyncPutSealedSetting(key, plaintext string) error {
+	now := time.Now().UTC()
+	enc := plaintext
+	if plaintext != "" && s.cipher != nil {
+		var err error
+		enc, err = s.cipher.Encrypt(plaintext)
+		if err != nil {
+			return err
+		}
+	}
+	if s.settingsEncOnly {
+		_, err := s.db.Exec(`
+			INSERT INTO app_settings(key, value_enc, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = excluded.updated_at
+		`, key, enc, now)
+		return err
+	}
+	var sealedVal any
+	if enc != "" {
+		sealedVal = []byte(enc)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO app_settings(key, value, sealed, updated_at) VALUES (?, '', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = '', sealed = excluded.sealed, updated_at = excluded.updated_at
+	`, key, sealedVal, now)
+	return err
 }
 
 func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {

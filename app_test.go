@@ -1,10 +1,16 @@
 package workbench
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/tp-life/dashbord/pkg/workbench/core"
+	"github.com/tp-life/dashbord/pkg/workbench/module"
 )
 
 func TestTwoBrandedAppsRunSimultaneouslyInIsolation(t *testing.T) {
@@ -66,5 +72,91 @@ func TestTwoBrandedAppsRunSimultaneouslyInIsolation(t *testing.T) {
 	_ = json.Unmarshal(recB.Body.Bytes(), &brandB)
 	if brandB["app_id"] != "beta-studio" || brandB["session_cookie"] != "beta_studio_session" {
 		t.Fatalf("unexpected appB brand payload: %v", brandB)
+	}
+}
+
+type secretSettingsMod struct{}
+
+func (secretSettingsMod) ID() string          { return "secretmod" }
+func (secretSettingsMod) Mount(r chi.Router)  {}
+func (secretSettingsMod) Close() error        { return nil }
+func (secretSettingsMod) Manifest() module.Manifest {
+	return module.Manifest{
+		ID:    "secretmod",
+		Title: "SecretMod",
+		SettingsSchema: []module.SettingField{
+			{Key: "endpoint", Type: "text", Label: "Endpoint"},
+			{Key: "api_key", Type: "secret", Label: "API Key"},
+		},
+	}
+}
+
+func TestSecretSettingsEncryptedAndMasked(t *testing.T) {
+	app, err := New(BrandConfig{
+		AppID:          "sec-test",
+		AppName:        "SecTest",
+		DefaultAddr:    "127.0.0.1:9603",
+		DefaultDataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer app.Close()
+	if err := app.Register(secretSettingsMod{}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	h := app.BuildHandler()
+
+	put := func(values map[string]any) {
+		body, _ := json.Marshal(map[string]any{"module_id": "secretmod", "values": values})
+		req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:9603/api/settings", bytes.NewReader(body))
+		req.Header.Set("Origin", "http://127.0.0.1:9603")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT /api/settings status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	get := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9603/api/settings", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings status=%d", rec.Code)
+		}
+		var out struct {
+			ModuleSettings map[string]map[string]any `json:"module_settings"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.ModuleSettings["secretmod"]
+	}
+
+	// 1. Save plaintext + secret.
+	put(map[string]any{"endpoint": "https://api.example.com", "api_key": "sk-super-secret-123"})
+
+	// Verify plaintext row never contains the secret.
+	plainJSON, _, _ := app.Store().GetSetting("module_settings_json")
+	if strings.Contains(plainJSON, "sk-super-secret-123") {
+		t.Fatalf("secret leaked into plaintext module_settings_json: %s", plainJSON)
+	}
+
+	// Verify GET returns masked placeholder.
+	got := get()
+	if got["endpoint"] != "https://api.example.com" || got["api_key"] != core.SecretMaskPlaceholder {
+		t.Fatalf("expected masked api_key, got %#v", got)
+	}
+
+	// 2. Resubmitting placeholder preserves the original decrypted secret.
+	put(map[string]any{"endpoint": "https://api2.example.com", "api_key": core.SecretMaskPlaceholder})
+	srvSettings := app.server.GetModuleSettings("secretmod")
+	if srvSettings["endpoint"] != "https://api2.example.com" || srvSettings["api_key"] != "sk-super-secret-123" {
+		t.Fatalf("placeholder did not preserve stored secret: %#v", srvSettings)
+	}
+
+	// 3. Clearing secret removes it.
+	put(map[string]any{"endpoint": "https://api2.example.com", "api_key": ""})
+	gotAfterClear := get()
+	if _, exists := gotAfterClear["api_key"]; exists {
+		t.Fatalf("expected cleared secret to be absent, got %#v", gotAfterClear)
 	}
 }

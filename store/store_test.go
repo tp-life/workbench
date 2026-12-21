@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -158,5 +159,103 @@ func TestModuleRecordsSyncNoReEmitAndFieldMerge(t *testing.T) {
 	afterStale, _ := st.GetModuleRecord("cover-studio", "projects", "p1")
 	if _, resurrected := afterStale.Body["width"]; resurrected {
 		t.Fatalf("deleted field 'width' was resurrected by older remote HLC: %#v", afterStale.Body)
+	}
+}
+
+func TestWrapStoreCacheDBBeforeMigrateAndLegacySettings(t *testing.T) {
+	dir := t.TempDir()
+	cip, err := crypto.LoadOrCreate(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	// Simulate a flagship Dashbord SQLite database with user_version=24 and encrypted app_settings(value_enc).
+	rawDB, err := Open(filepath.Join(dir, "main.db"), cip)
+	if err != nil {
+		t.Fatalf("open base: %v", err)
+	}
+	defer rawDB.Close()
+	cacheSt, err := Open(filepath.Join(dir, "cache.db"), cip)
+	if err != nil {
+		t.Fatalf("open cache: %v", err)
+	}
+	defer cacheSt.Close()
+
+	_, err = rawDB.DB().Exec(`
+		DROP TABLE app_settings;
+		CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_enc TEXT NOT NULL DEFAULT '', updated_at DATETIME NOT NULL);
+		CREATE TABLE legacy_items (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+		INSERT INTO legacy_items(id, title) VALUES ('1', 'hello');
+		PRAGMA user_version = 24;
+	`)
+	if err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+
+	var hookCalls []string
+	wrapped, err := Wrap(rawDB.DB(), cip,
+		WithCacheDB(cacheSt.DB()),
+		WithSkipKernelUserVersion(),
+		WithSyncHook(func(mod, entityType, entityID string, deleted bool) error {
+			hookCalls = append(hookCalls, mod+"/"+entityType+"/"+entityID)
+			return nil
+		}),
+		WithBeforeMigrate(func(moduleID string, db *sql.DB) error {
+			if moduleID == "demo" {
+				_, err := db.Exec(`ALTER TABLE legacy_items RENAME TO demo_items`)
+				return err
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("wrap: %v", err)
+	}
+	// Closing wrapped store must not close rawDB.
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped close: %v", err)
+	}
+	if err := rawDB.DB().Ping(); err != nil {
+		t.Fatalf("rawDB closed unexpectedly: %v", err)
+	}
+	if wrapped.CacheDB() != cacheSt.DB() {
+		t.Fatalf("expected CacheDB to return attached cache handle")
+	}
+
+	// BeforeMigrate renames legacy_items -> demo_items before namespace check.
+	err = wrapped.MigrateModule("demo", []module.Migration{
+		{Version: 1, UpSQL: `CREATE TABLE IF NOT EXISTS demo_items (id TEXT PRIMARY KEY, title TEXT NOT NULL);`},
+	})
+	if err != nil {
+		t.Fatalf("MigrateModule with beforeMigrate failed: %v", err)
+	}
+	var title string
+	if err := wrapped.DB().QueryRow(`SELECT title FROM demo_items WHERE id = '1'`).Scan(&title); err != nil || title != "hello" {
+		t.Fatalf("expected migrated row 'hello', got %q (err=%v)", title, err)
+	}
+
+	// PutPrefSetting writes encrypted value_enc and invokes syncHook with ("preferences", "pref", key).
+	if err := wrapped.PutPrefSetting("schedule_settings", `{"show_lunar":true}`, true); err != nil {
+		t.Fatalf("PutPrefSetting: %v", err)
+	}
+	var rawEnc string
+	if err := rawDB.DB().QueryRow(`SELECT value_enc FROM app_settings WHERE key = 'schedule_settings'`).Scan(&rawEnc); err != nil {
+		t.Fatalf("scan value_enc: %v", err)
+	}
+	if rawEnc == `{"show_lunar":true}` {
+		t.Fatalf("expected app_settings.value_enc to be encrypted, got plaintext")
+	}
+	got, ok, err := wrapped.GetSetting("schedule_settings")
+	if err != nil || !ok || got != `{"show_lunar":true}` {
+		t.Fatalf("GetSetting roundtrip failed: ok=%v got=%q err=%v", ok, got, err)
+	}
+	if len(hookCalls) != 1 || hookCalls[0] != "preferences/pref/schedule_settings" {
+		t.Fatalf("unexpected syncHook calls: %v", hookCalls)
+	}
+
+	// Verify PRAGMA user_version was untouched by Wrap.
+	var uv int
+	_ = rawDB.DB().QueryRow(`PRAGMA user_version`).Scan(&uv)
+	if uv != 24 {
+		t.Fatalf("expected PRAGMA user_version to stay 24, got %d", uv)
 	}
 }

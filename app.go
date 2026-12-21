@@ -21,15 +21,22 @@ import (
 	"github.com/tp-life/dashbord/pkg/workbench/module"
 	"github.com/tp-life/dashbord/pkg/workbench/moduledata"
 	"github.com/tp-life/dashbord/pkg/workbench/store"
+	"github.com/tp-life/dashbord/pkg/workbench/syncer"
 	"github.com/tp-life/dashbord/pkg/workbench/workspace"
 )
 
 type Option func(*options)
 
 type options struct {
-	parentPID   int
-	masterKeyFD int
-	extraBlocks []module.HomeBlockSpec
+	parentPID     int
+	masterKeyFD   int
+	extraBlocks   []module.HomeBlockSpec
+	beforeMigrate func(moduleID string, db *sql.DB) error
+}
+
+// WithBeforeMigrate registers a hook executed right before a module's SQLite migrations run.
+func WithBeforeMigrate(fn func(moduleID string, db *sql.DB) error) Option {
+	return func(o *options) { o.beforeMigrate = fn }
 }
 
 // WithParentPID instructs the host process to shut down gracefully if parentPID exits (used by Tauri desktop shells).
@@ -55,8 +62,9 @@ type App struct {
 	store   *store.Store
 	bus     *events.Bus
 	broker  *broker.Broker
-	mods    []module.Module
-	opts    options
+	mods         []module.Module
+	syncAdapters []syncer.Adapter
+	opts         options
 
 	server *core.Server
 }
@@ -114,6 +122,9 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 		lock.Release()
 		return nil, fmt.Errorf("open kernel store: %w", err)
 	}
+	if o.beforeMigrate != nil {
+		st.SetBeforeMigrate(o.beforeMigrate)
+	}
 
 	bus := events.New()
 	bus.Tap(func(ev events.Event) {
@@ -159,8 +170,9 @@ func (a *App) Store() *store.Store          { return a.store }
 func (a *App) Cipher() *crypto.Cipher       { return a.cipher }
 func (a *App) Events() *events.Bus          { return a.bus }
 func (a *App) Broker() *broker.Broker       { return a.broker }
-func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
-func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }
+func (a *App) Blobs() *moduledata.Service       { a.BuildHandler(); return a.server.Blobs }
+func (a *App) Extensions() *extensions.Host     { a.BuildHandler(); return a.server.Extensions }
+func (a *App) SyncAdapters() []syncer.Adapter   { return append([]syncer.Adapter(nil), a.syncAdapters...) }
 
 // Register attaches one or more feature modules, immediately applying any module-scoped SQLite
 // migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.
@@ -177,6 +189,11 @@ func (a *App) Register(mods ...module.Module) error {
 		}
 		for _, item := range man.SlotItems {
 			a.broker.ContributeSlot(m.ID(), item)
+		}
+		if sp, ok := m.(syncer.Provider); ok {
+			if ad := sp.SyncAdapter(); ad != nil {
+				a.syncAdapters = append(a.syncAdapters, ad)
+			}
 		}
 		a.mods = append(a.mods, m)
 	}

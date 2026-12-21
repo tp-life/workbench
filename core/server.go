@@ -542,12 +542,81 @@ func (s *Server) handleToggleModule(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": id, "enabled": body.Enabled})
 }
 
+// SecretMaskPlaceholder is returned by GET /api/settings for configured type="secret" fields.
+// Submitting this placeholder back in PUT /api/settings preserves the stored encrypted secret.
+const SecretMaskPlaceholder = "••••••••"
+
+const moduleSettingsSecretsKey = "module_settings_secrets"
+
+func (s *Server) secretKeysByModule() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	for _, m := range s.Modules {
+		man := module.Describe(m)
+		for _, f := range man.SettingsSchema {
+			if f.Type == "secret" && f.Key != "" {
+				if out[man.ID] == nil {
+					out[man.ID] = map[string]bool{}
+				}
+				out[man.ID][f.Key] = true
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) loadModuleSecrets() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	raw, ok, err := s.Store.GetSealedSetting(moduleSettingsSecretsKey)
+	if err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+// GetModuleSettings returns the merged non-secret + decrypted secret settings for moduleID
+// for server-side consumption (never send the return value directly to browsers).
+func (s *Server) GetModuleSettings(moduleID string) map[string]any {
+	res := map[string]any{}
+	modSettingsRaw, _, _ := s.Store.GetSetting("module_settings_json")
+	if modSettingsRaw != "" {
+		all := map[string]map[string]any{}
+		if json.Unmarshal([]byte(modSettingsRaw), &all) == nil {
+			for k, v := range all[moduleID] {
+				res[k] = v
+			}
+		}
+	}
+	secrets := s.loadModuleSecrets()
+	for k, v := range secrets[moduleID] {
+		if v != "" {
+			res[k] = v
+		}
+	}
+	return res
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	pwHash, hasPW, _ := s.Store.GetSetting("panel_password_hash")
 	modSettingsRaw, _, _ := s.Store.GetSetting("module_settings_json")
 	modSettings := map[string]map[string]any{}
 	if modSettingsRaw != "" {
 		_ = json.Unmarshal([]byte(modSettingsRaw), &modSettings)
+	}
+	secretSchema := s.secretKeysByModule()
+	secrets := s.loadModuleSecrets()
+	// Strip any accidentally stored secret keys from plaintext map and mask configured secrets.
+	for modID, keys := range secretSchema {
+		for k := range keys {
+			if modSettings[modID] != nil {
+				delete(modSettings[modID], k)
+			}
+			if secrets[modID] != nil && secrets[modID][k] != "" {
+				if modSettings[modID] == nil {
+					modSettings[modID] = map[string]any{}
+				}
+				modSettings[modID][k] = SecretMaskPlaceholder
+			}
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"has_password":    hasPW && pwHash != "",
@@ -610,11 +679,57 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if modSettingsRaw != "" {
 			_ = json.Unmarshal([]byte(modSettingsRaw), &all)
 		}
-		all[body.ModuleID] = body.ModuleSettings
+		secretKeys := s.secretKeysByModule()[body.ModuleID]
+		plainValues := map[string]any{}
+		secrets := s.loadModuleSecrets()
+		secretsChanged := false
+
+		for k, v := range body.ModuleSettings {
+			if secretKeys[k] {
+				strVal, _ := v.(string)
+				if strVal == SecretMaskPlaceholder {
+					// Unchanged masked value: preserve existing encrypted secret.
+					continue
+				}
+				if strings.TrimSpace(strVal) == "" {
+					if secrets[body.ModuleID] != nil {
+						delete(secrets[body.ModuleID], k)
+						if len(secrets[body.ModuleID]) == 0 {
+							delete(secrets, body.ModuleID)
+						}
+						secretsChanged = true
+					}
+				} else {
+					if secrets[body.ModuleID] == nil {
+						secrets[body.ModuleID] = map[string]string{}
+					}
+					secrets[body.ModuleID][k] = strVal
+					secretsChanged = true
+				}
+				continue
+			}
+			plainValues[k] = v
+		}
+
+		all[body.ModuleID] = plainValues
 		encoded, _ := json.Marshal(all)
 		if err := s.Store.PutSetting("module_settings_json", string(encoded), true); err != nil {
 			httpx.WriteErr(w, http.StatusInternalServerError, err)
 			return
+		}
+		if secretsChanged {
+			secEncoded, _ := json.Marshal(secrets)
+			if err := s.Store.PutSealedSetting(moduleSettingsSecretsKey, string(secEncoded), false); err != nil {
+				httpx.WriteErr(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
+		if s.Bus != nil {
+			s.Bus.Publish(events.Event{
+				Type:    "preferences.changed",
+				Source:  body.ModuleID,
+				Payload: map[string]any{"module_id": body.ModuleID},
+			})
 		}
 	}
 
