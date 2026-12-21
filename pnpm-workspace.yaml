@@ -2,4 +2,5 @@ packages:
   - "ui"
   - "sdk"
   - "shell"
-  - "../examples/starter-app/web"
+  - "../modules/*/web"
+  - "../examples/*/web"

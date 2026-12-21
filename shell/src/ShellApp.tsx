@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -12,6 +12,7 @@ import {
   Compass,
   Eye,
   EyeOff,
+  GripVertical,
   Home,
   Layers,
   Lock,
@@ -20,6 +21,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRight,
   Radio,
   Search,
   Settings,
@@ -35,12 +37,14 @@ import type {
   BrokerTopologySnapshot,
   CleanupFn,
   CollectionClient,
+  CommandSpec,
   LiveEventClient,
   RouteTarget,
   Tone,
   WorkbenchLiveEvent,
   WorkbenchModuleContext,
   WorkbenchModuleUI,
+  WorkbenchPageProps,
 } from '@workbench/sdk'
 import { HostUIProvider, useHostUI } from './hostUI'
 import { MediaProvider, useMedia } from './media'
@@ -285,6 +289,30 @@ function ShellInner({
   const [newPassword, setNewPassword] = useState('')
   const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
   const [, setBrokerTick] = useState(0)
+  const [cmdTick, setCmdTick] = useState(0)
+  const [visitedModules, setVisitedModules] = useState<string[]>(() =>
+    route.module && route.module !== 'workspace' ? [route.module] : [],
+  )
+  const [draggingBlockId, setDraggingBlockId] = useState<string | null>(null)
+  const [dragOverZone, setDragOverZone] = useState<string | null>(null)
+  const [isWide, setIsWide] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 1280px)')
+    const onChange = () => setIsWide(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  const dynamicCommandsRef = useRef<Map<symbol, { moduleId: string; items: CommandSpec[] }>>(new Map())
+  const lazyPagesRef = useRef<Map<string, React.LazyExoticComponent<React.ComponentType<WorkbenchPageProps>>>>(
+    new Map(),
+  )
+  const lastRouteByModRef = useRef<Map<string, { tab: string; ref?: string }>>(new Map())
 
   const enabledMap = useMemo(() => {
     const m = new Map<string, boolean>()
@@ -338,6 +366,18 @@ function ShellInner({
       events: eventsClient,
       capabilities: brokerRef.current!.clientFor(moduleId),
       slots: brokerRef.current!.slotsFor(moduleId),
+      commands: {
+        register: (items: CommandSpec[]) => {
+          const tok = Symbol(moduleId)
+          dynamicCommandsRef.current.set(tok, { moduleId, items })
+          setCmdTick((t) => t + 1)
+          return () => {
+            if (dynamicCommandsRef.current.delete(tok)) {
+              setCmdTick((t) => t + 1)
+            }
+          }
+        },
+      },
       blobs: createBlobClient(moduleId),
       navigate: onNavigate,
       collection: <T = Record<string, any>,>(name: string) => createCollectionClient<T>(moduleId, name),
@@ -350,34 +390,87 @@ function ShellInner({
     brokerRef.current?.setContextResolver(makeContext)
   }, [makeContext])
 
-  const refreshWorkspace = useCallback(async () => {
-    const [modRes, wsRes, actRes, topoRes, setRes] = await Promise.all([
+  const refreshModulesAndTopology = useCallback(async () => {
+    const [modRes, topoRes] = await Promise.all([
       jsonFetch<{ manifests: BackendManifest[] }>('/api/modules'),
-      jsonFetch<{ summaries: ModuleSummary[]; blocks: WorkspaceBlockMeta[]; layout: WorkspaceLayout }>(
-        '/api/workspace/summary',
-      ),
-      jsonFetch<{ items: ActivityItem[]; unread: number }>('/api/activity'),
       jsonFetch<BrokerTopologySnapshot>('/api/broker/v1/topology'),
-      jsonFetch<{ module_settings: Record<string, Record<string, any>> }>('/api/settings'),
     ])
     setManifests(modRes.manifests || [])
-    setSummaries(wsRes.summaries || [])
-    setBlocks(wsRes.blocks || [])
-    setLayout(wsRes.layout || { order: [], hidden: [], spans: {} })
-    setActivities(actRes.items || [])
-    setUnreadCount(actRes.unread || 0)
-    setModuleSettings(setRes.module_settings || {})
     brokerRef.current?.syncTopology(topoRes)
   }, [])
+
+  const refreshSummary = useCallback(async () => {
+    const wsRes = await jsonFetch<{
+      summaries: ModuleSummary[]
+      blocks: WorkspaceBlockMeta[]
+      layout: WorkspaceLayout
+    }>('/api/workspace/summary')
+    setSummaries(wsRes.summaries || [])
+    setBlocks(wsRes.blocks || [])
+    setLayout(wsRes.layout || { order: [], hidden: [], spans: {}, side: [] })
+  }, [])
+
+  const refreshActivity = useCallback(async () => {
+    const actRes = await jsonFetch<{ items: ActivityItem[]; unread: number }>('/api/activity')
+    setActivities(actRes.items || [])
+    setUnreadCount(actRes.unread || 0)
+  }, [])
+
+  const refreshSettings = useCallback(async () => {
+    const setRes = await jsonFetch<{ module_settings: Record<string, Record<string, any>> }>('/api/settings')
+    setModuleSettings(setRes.module_settings || {})
+  }, [])
+
+  const refreshWorkspace = useCallback(async () => {
+    await Promise.all([
+      refreshModulesAndTopology(),
+      refreshSummary(),
+      refreshActivity(),
+      refreshSettings(),
+    ])
+  }, [refreshActivity, refreshModulesAndTopology, refreshSettings, refreshSummary])
 
   useEffect(() => {
     void refreshWorkspace()
   }, [refreshWorkspace])
 
-  // Connect live SSE bus and fan out all domain events to active modules
+  const routeModuleRef = useRef(route.module)
+  const summaryStaleRef = useRef(false)
+  useEffect(() => {
+    routeModuleRef.current = route.module
+    if (route.module === 'workspace' && summaryStaleRef.current) {
+      summaryStaleRef.current = false
+      void refreshSummary()
+    }
+  }, [refreshSummary, route.module])
+
+  // Track visited modules for Keep-Alive mounting & clean up disabled modules
+  useEffect(() => {
+    if (route.module && route.module !== 'workspace' && isModuleEnabled(route.module)) {
+      setVisitedModules((prev) => (prev.includes(route.module) ? prev : [...prev, route.module]))
+    }
+  }, [isModuleEnabled, route.module])
+
+  useEffect(() => {
+    setVisitedModules((prev) => {
+      const next = prev.filter((id) => isModuleEnabled(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [isModuleEnabled])
+
+  // Connect live SSE bus and fan out domain events with targeted, debounced shell refreshes
   useEffect(() => {
     if (typeof EventSource === 'undefined') return
     const es = new EventSource('/api/events/stream')
+    const pendingTimers: Record<string, ReturnType<typeof setTimeout>> = {}
+    const schedule = (key: string, fn: () => Promise<void>, delayMs = 300) => {
+      if (pendingTimers[key]) clearTimeout(pendingTimers[key])
+      pendingTimers[key] = setTimeout(() => {
+        delete pendingTimers[key]
+        void fn().catch(() => {})
+      }, delayMs)
+    }
+
     es.onopen = () => setSseConnected(true)
     es.onerror = () => setSseConnected(false)
     es.onmessage = (msg) => {
@@ -394,22 +487,40 @@ function ShellInner({
             // isolate subscriber errors
           }
         })
-        if (
-          ev.type?.endsWith('.changed') ||
-          ev.type === 'schedule.reminder' ||
-          ev.type === 'activity.created'
-        ) {
-          void refreshWorkspace()
+        const t = ev.type || ''
+        if (t === 'features.changed' || t === 'plugins.changed' || t === 'connectors.changed') {
+          schedule('mods', refreshModulesAndTopology, 200)
+          if (routeModuleRef.current === 'workspace') {
+            schedule('summary', refreshSummary, 300)
+          } else {
+            summaryStaleRef.current = true
+          }
+        } else if (t === 'preferences.changed') {
+          schedule('settings', refreshSettings, 250)
+        } else if (t === 'activity.created' || t === 'schedule.reminder') {
+          schedule('activity', refreshActivity, 250)
+          if (routeModuleRef.current === 'workspace') {
+            schedule('summary', refreshSummary, 350)
+          } else {
+            summaryStaleRef.current = true
+          }
+        } else if (t.endsWith('.changed')) {
+          if (routeModuleRef.current === 'workspace') {
+            schedule('summary', refreshSummary, 350)
+          } else {
+            summaryStaleRef.current = true
+          }
         }
       } catch {
         // ignore malformed frames
       }
     }
     return () => {
+      Object.values(pendingTimers).forEach((timer) => clearTimeout(timer))
       es.close()
       setSseConnected(false)
     }
-  }, [refreshWorkspace])
+  }, [refreshActivity, refreshModulesAndTopology, refreshSettings, refreshSummary])
 
   // Lazy activation lifecycle for registered frontend modules
   const cleanupsRef = useRef<Map<string, CleanupFn>>(new Map())
@@ -493,6 +604,9 @@ function ShellInner({
 
   const activeModuleUI = route.module !== 'workspace' ? uiModuleMap.get(route.module) : undefined
   const activeTab = route.tab || activeModuleUI?.navItems?.[0]?.id || 'overview'
+  if (route.module !== 'workspace') {
+    lastRouteByModRef.current.set(route.module, { tab: activeTab, ref: route.ref })
+  }
 
   const saveLayout = async (next: WorkspaceLayout) => {
     setLayout(next)
@@ -517,9 +631,34 @@ function ShellInner({
     void saveLayout({ ...layout, order })
   }
 
-  const toggleBlockSpan = (blockId: string) => {
-    const current = layout.spans?.[blockId] || 6
-    const nextSpan = current >= 12 ? 6 : 12
+  const reorderBlock = (draggedId: string, targetId: string, targetSide: boolean) => {
+    if (!draggedId || draggedId === targetId) return
+    const order = layout.order.filter((id) => id !== draggedId)
+    const targetIdx = order.indexOf(targetId)
+    if (targetIdx < 0) {
+      order.push(draggedId)
+    } else {
+      order.splice(targetIdx, 0, draggedId)
+    }
+    const sideSet = new Set(layout.side || [])
+    if (targetSide) sideSet.add(draggedId)
+    else sideSet.delete(draggedId)
+    void saveLayout({ ...layout, order, side: Array.from(sideSet) })
+  }
+
+  const moveBlockToZone = (blockId: string, toSide: boolean) => {
+    const sideSet = new Set(layout.side || [])
+    if (toSide) sideSet.add(blockId)
+    else sideSet.delete(blockId)
+    void saveLayout({ ...layout, side: Array.from(sideSet) })
+  }
+
+  const cycleBlockSpan = (blockId: string) => {
+    const meta = blockMetaMap.get(blockId)
+    const current = layout.spans?.[blockId] || meta?.default_span || 6
+    const steps = [4, 6, 8, 12]
+    const idx = steps.indexOf(current)
+    const nextSpan = steps[(idx + 1) % steps.length]
     void saveLayout({ ...layout, spans: { ...(layout.spans || {}), [blockId]: nextSpan } })
   }
 
@@ -587,10 +726,23 @@ function ShellInner({
         }
       }
     }
+    // Merge dynamically registered commands from active modules (ctx.commands.register)
+    for (const entry of dynamicCommandsRef.current.values()) {
+      if (!isModuleEnabled(entry.moduleId)) continue
+      const modTitle = uiModuleMap.get(entry.moduleId)?.title || entry.moduleId
+      for (const c of entry.items) {
+        cmds.push({
+          id: `dyn:${entry.moduleId}:${c.id}`,
+          title: c.title,
+          sub: c.sub || modTitle,
+          run: () => c.run(makeContext(entry.moduleId)),
+        })
+      }
+    }
     const q = cmdQuery.trim().toLowerCase()
     if (!q) return cmds
     return cmds.filter((c) => c.title.toLowerCase().includes(q) || (c.sub || '').toLowerCase().includes(q))
-  }, [cmdQuery, makeContext, onChangeThemeMode, onNavigate, theme, visibleRailModules])
+  }, [cmdQuery, cmdTick, isModuleEnabled, makeContext, onChangeThemeMode, onNavigate, theme, uiModuleMap, visibleRailModules])
 
   const isFullBleed = route.module !== 'workspace' && Boolean(activeModuleUI?.fullBleed)
   const showSecondaryNav =
@@ -647,16 +799,19 @@ function ShellInner({
 
         <div style={{ width: 24, height: 1, background: 'var(--color-hairline)', margin: '2px 0' }} />
 
-        {visibleRailModules.map((m) => (
-          <RailIconButton
-            key={m.id}
-            active={route.module === m.id}
-            label={m.title}
-            onClick={() => onNavigate({ module: m.id })}
-          >
-            {renderIcon(m.icon || m.id, 18)}
-          </RailIconButton>
-        ))}
+        {visibleRailModules.map((m) => {
+          const IconComp = m.ui?.iconComponent
+          return (
+            <RailIconButton
+              key={m.id}
+              active={route.module === m.id}
+              label={m.title}
+              onClick={() => onNavigate({ module: m.id })}
+            >
+              {IconComp ? <IconComp size={18} /> : renderIcon(m.icon || m.id, 18)}
+            </RailIconButton>
+          )
+        })}
 
         <div style={{ flex: 1 }} />
 
@@ -890,7 +1045,7 @@ function ShellInner({
                   }}
                 >
                   <div style={{ fontSize: 13 }}>
-                    <strong>声明式首页编排模式：</strong>可调整任意模块卡片的顺序、宽度（6列/12列）或显隐状态，停用模块重新开启后会自动恢复原位。
+                    <strong>声明式首页编排模式：</strong>可拖拽卡片换位、拖入/移出右侧栏、切换宽度（4/6/8/12列）或显隐状态，停用模块重新开启后会自动恢复原位。
                   </div>
                   {(layout.hidden || []).length > 0 && (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -911,199 +1066,382 @@ function ShellInner({
                 </div>
               )}
 
-              {/* 12-Column Declarative Workbench Grid */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(12, minmax(0, 1fr))',
-                  gap: 16,
-                }}
-              >
-                {layout.order
-                  .filter((id) => !(layout.hidden || []).includes(id))
-                  .map((blockId) => {
-                    const meta = blockMetaMap.get(blockId)
-                    const span = layout.spans?.[blockId] || meta?.default_span || 6
-                    const ownerMod = meta ? uiModuleMap.get(meta.module_id) : undefined
-                    const CustomWidget = ownerMod?.HomeWidgets?.[blockId]
+              {(() => {
+                const hiddenSet = new Set(layout.hidden || [])
+                const sideSet = new Set(layout.side || [])
+                const visibleIds = layout.order.filter((id) => !hiddenSet.has(id))
+                const showSideColumn = isWide && (editingHome || visibleIds.some((id) => sideSet.has(id)))
+                const mainIds = showSideColumn ? visibleIds.filter((id) => !sideSet.has(id)) : visibleIds
+                const sideIds = showSideColumn ? visibleIds.filter((id) => sideSet.has(id)) : []
 
-                    return (
-                      <div key={blockId} style={{ gridColumn: `span ${Math.min(12, Math.max(4, span))}` }}>
-                        {editingHome && (
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '6px 10px',
-                              marginBottom: 6,
-                              borderRadius: 'var(--radius-md)',
-                              background: 'var(--color-surface)',
-                              border: '1px dashed var(--color-hairline-strong)',
-                              fontSize: 12,
-                            }}
-                          >
-                            <span style={{ fontWeight: 600 }}>{meta?.title || blockId}</span>
-                            <div style={{ display: 'flex', gap: 4 }}>
+                const renderBlockItem = (blockId: string, inSide: boolean) => {
+                  const meta = blockMetaMap.get(blockId)
+                  const span = inSide ? 12 : layout.spans?.[blockId] || meta?.default_span || 6
+                  const ownerMod = meta ? uiModuleMap.get(meta.module_id) : undefined
+                  const CustomWidget = ownerMod?.HomeWidgets?.[blockId]
+                  const isDragging = draggingBlockId === blockId
+
+                  return (
+                    <div
+                      key={blockId}
+                      draggable={editingHome}
+                      onDragStart={(e) => {
+                        if (!editingHome) return
+                        setDraggingBlockId(blockId)
+                        e.dataTransfer.effectAllowed = 'move'
+                        e.dataTransfer.setData('text/plain', blockId)
+                      }}
+                      onDragEnd={() => {
+                        setDraggingBlockId(null)
+                        setDragOverZone(null)
+                      }}
+                      onDragOver={(e) => {
+                        if (!editingHome || !draggingBlockId || draggingBlockId === blockId) return
+                        e.preventDefault()
+                        e.dataTransfer.dropEffect = 'move'
+                      }}
+                      onDrop={(e) => {
+                        if (!editingHome) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        const src = draggingBlockId || e.dataTransfer.getData('text/plain')
+                        setDraggingBlockId(null)
+                        setDragOverZone(null)
+                        if (src && src !== blockId) {
+                          reorderBlock(src, blockId, inSide)
+                        }
+                      }}
+                      style={{
+                        gridColumn: inSide ? undefined : `span ${Math.min(12, Math.max(4, span))}`,
+                        opacity: isDragging ? 0.45 : 1,
+                        transition: 'opacity 120ms ease',
+                      }}
+                    >
+                      {editingHome && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '6px 10px',
+                            marginBottom: 6,
+                            borderRadius: 'var(--radius-md)',
+                            background: 'var(--color-surface)',
+                            border: '1px dashed var(--color-hairline-strong)',
+                            fontSize: 12,
+                            cursor: 'grab',
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <GripVertical size={13} style={{ color: 'var(--color-muted)' }} />
+                            {meta?.title || blockId}
+                          </span>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost"
+                              style={{ height: 26, padding: '0 6px' }}
+                              onClick={() => moveBlock(blockId, -1)}
+                              title="上移"
+                            >
+                              <ArrowUp size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost"
+                              style={{ height: 26, padding: '0 6px' }}
+                              onClick={() => moveBlock(blockId, 1)}
+                              title="下移"
+                            >
+                              <ArrowDown size={13} />
+                            </button>
+                            {!inSide && (
                               <button
                                 type="button"
                                 className="ui-btn ui-btn-ghost"
                                 style={{ height: 26, padding: '0 6px' }}
-                                onClick={() => moveBlock(blockId, -1)}
-                                title="上移"
-                              >
-                                <ArrowUp size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                className="ui-btn ui-btn-ghost"
-                                style={{ height: 26, padding: '0 6px' }}
-                                onClick={() => moveBlock(blockId, 1)}
-                                title="下移"
-                              >
-                                <ArrowDown size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                className="ui-btn ui-btn-ghost"
-                                style={{ height: 26, padding: '0 6px' }}
-                                onClick={() => toggleBlockSpan(blockId)}
-                                title="切换半宽/全宽"
+                                onClick={() => cycleBlockSpan(blockId)}
+                                title="切换列宽（4/6/8/12列）"
                               >
                                 {span >= 12 ? <Columns2 size={13} /> : <Maximize2 size={13} />}
                                 <span className="font-mono">{span}列</span>
                               </button>
+                            )}
+                            {isWide && (
                               <button
                                 type="button"
                                 className="ui-btn ui-btn-ghost"
                                 style={{ height: 26, padding: '0 6px' }}
-                                onClick={() => toggleBlockHidden(blockId)}
-                                title="隐藏区块"
+                                onClick={() => moveBlockToZone(blockId, !inSide)}
+                                title={inSide ? '移回主区域' : '移至右侧栏'}
                               >
-                                <EyeOff size={13} />
+                                <PanelRight size={13} />
+                                <span>{inSide ? '主区' : '侧栏'}</span>
                               </button>
-                            </div>
+                            )}
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost"
+                              style={{ height: 26, padding: '0 6px' }}
+                              onClick={() => toggleBlockHidden(blockId)}
+                              title="隐藏区块"
+                            >
+                              <EyeOff size={13} />
+                            </button>
                           </div>
-                        )}
+                        </div>
+                      )}
 
-                        {blockId === 'alerts' ? (
-                          <Card
-                            title="系统状态与统一健康度"
-                            subtitle={
-                              allAlerts.length === 0
-                                ? '所有已激活模块运行正常，能力总线与本地加密存储就绪'
-                                : `发现 ${allAlerts.length} 项待关注提醒`
-                            }
-                            action={
-                              <Pill
-                                tone={allAlerts.length === 0 ? 'ok' : 'warn'}
-                                label={allAlerts.length === 0 ? '全部正常' : `${allAlerts.length} 项提醒`}
-                              />
-                            }
-                          >
-                            {allAlerts.length === 0 ? (
-                              <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
-                                当前宿主运行于 <span className="font-mono">{brand.profile}</span> 模式，已挂载{' '}
-                                <strong>{visibleRailModules.length}</strong> 个功能模块。点击右上角「编排工作台」或左下角「统一设置」可随时定制你的专属面板。
-                              </div>
-                            ) : (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                {allAlerts.map((a) => (
-                                  <div
-                                    key={a.id}
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      padding: '8px 12px',
-                                      borderRadius: 'var(--radius-md)',
-                                      background: 'var(--color-surface)',
-                                    }}
-                                  >
-                                    <div>
-                                      <Pill tone={a.severity} label={a.title} />
-                                      {a.detail && (
-                                        <span style={{ marginLeft: 8, fontSize: 12.5, color: 'var(--color-muted)' }}>
-                                          {a.detail}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {a.link && (
-                                      <button
-                                        type="button"
-                                        className="ui-btn"
-                                        style={{ height: 28, fontSize: 12 }}
-                                        onClick={() => onNavigate(a.link!)}
-                                      >
-                                        查看
-                                      </button>
+                      {blockId === 'alerts' ? (
+                        <Card
+                          title="系统状态与统一健康度"
+                          subtitle={
+                            allAlerts.length === 0
+                              ? '所有已激活模块运行正常，能力总线与本地加密存储就绪'
+                              : `发现 ${allAlerts.length} 项待关注提醒`
+                          }
+                          action={
+                            <Pill
+                              tone={allAlerts.length === 0 ? 'ok' : 'warn'}
+                              label={allAlerts.length === 0 ? '全部正常' : `${allAlerts.length} 项提醒`}
+                            />
+                          }
+                        >
+                          {allAlerts.length === 0 ? (
+                            <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
+                              当前宿主运行于 <span className="font-mono">{brand.profile}</span> 模式，已挂载{' '}
+                              <strong>{visibleRailModules.length}</strong> 个功能模块。点击右上角「编排工作台」或左下角「统一设置」可随时定制你的专属面板。
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                              {allAlerts.map((a) => (
+                                <div
+                                  key={a.id}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    padding: '8px 12px',
+                                    borderRadius: 'var(--radius-md)',
+                                    background: 'var(--color-surface)',
+                                  }}
+                                >
+                                  <div>
+                                    <Pill tone={a.severity} label={a.title} />
+                                    {a.detail && (
+                                      <span style={{ marginLeft: 8, fontSize: 12.5, color: 'var(--color-muted)' }}>
+                                        {a.detail}
+                                      </span>
                                     )}
                                   </div>
-                                ))}
-                              </div>
-                            )}
-                          </Card>
-                        ) : blockId === 'activity' ? (
-                          <Card
-                            title="最近系统与模块动态"
-                            subtitle="来自宿主事件总线（SSE）的持久化活动流"
-                            action={<Activity size={16} style={{ color: 'var(--color-muted)' }} />}
-                          >
-                            {activities.length === 0 ? (
-                              <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
-                                暂无近期活动事件。当模块保存记录、触发能力或变更开关时会自动记录在此。
-                              </div>
-                            ) : (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                {activities.slice(0, 5).map((act) => (
-                                  <div
-                                    key={act.id}
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      fontSize: 13,
-                                      padding: '6px 0',
-                                      borderBottom: '1px solid var(--color-hairline-soft)',
-                                    }}
-                                  >
-                                    <div>
-                                      <span style={{ fontWeight: 500 }}>{act.summary}</span>
-                                      <span style={{ color: 'var(--color-muted)', marginLeft: 8, fontSize: 12 }}>
-                                        [{act.source}]
-                                      </span>
-                                    </div>
-                                    <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-subtle)' }}>
-                                      {new Date(act.created_at).toLocaleTimeString()}
+                                  {a.link && (
+                                    <button
+                                      type="button"
+                                      className="ui-btn"
+                                      style={{ height: 28, fontSize: 12 }}
+                                      onClick={() => onNavigate(a.link!)}
+                                    >
+                                      查看
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </Card>
+                      ) : blockId === 'activity' ? (
+                        <Card
+                          title="最近系统与模块动态"
+                          subtitle="来自宿主事件总线（SSE）的持久化活动流"
+                          action={<Activity size={16} style={{ color: 'var(--color-muted)' }} />}
+                        >
+                          {activities.length === 0 ? (
+                            <div style={{ fontSize: 13, color: 'var(--color-muted)' }}>
+                              暂无近期活动事件。当模块保存记录、触发能力或变更开关时会自动记录在此。
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                              {activities.slice(0, 5).map((act) => (
+                                <div
+                                  key={act.id}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    fontSize: 13,
+                                    padding: '6px 0',
+                                    borderBottom: '1px solid var(--color-hairline-soft)',
+                                  }}
+                                >
+                                  <div>
+                                    <span style={{ fontWeight: 500 }}>{act.summary}</span>
+                                    <span style={{ color: 'var(--color-muted)', marginLeft: 8, fontSize: 12 }}>
+                                      [{act.source}]
                                     </span>
                                   </div>
-                                ))}
-                              </div>
-                            )}
-                          </Card>
-                        ) : CustomWidget && meta ? (
-                          <CustomWidget ctx={makeContext(meta.module_id)} span={span} />
+                                  <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-subtle)' }}>
+                                    {new Date(act.created_at).toLocaleTimeString()}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </Card>
+                      ) : CustomWidget && meta ? (
+                        <CustomWidget ctx={makeContext(meta.module_id)} span={span} />
+                      ) : (
+                        <SummaryBlockCard
+                          meta={meta || { id: blockId, module_id: blockId, title: blockId, default_span: span }}
+                          summary={summaryByModule.get(meta?.module_id || blockId)}
+                          onOpen={() => onNavigate({ module: meta?.module_id || blockId })}
+                        />
+                      )}
+                    </div>
+                  )
+                }
+
+                return (
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16 }}>
+                    {/* 12-Column Primary Workbench Grid */}
+                    <div
+                      onDragOver={(e) => {
+                        if (!editingHome || !draggingBlockId) return
+                        e.preventDefault()
+                        setDragOverZone('main')
+                      }}
+                      onDrop={(e) => {
+                        if (!editingHome) return
+                        e.preventDefault()
+                        const src = draggingBlockId || e.dataTransfer.getData('text/plain')
+                        setDraggingBlockId(null)
+                        setDragOverZone(null)
+                        if (src) moveBlockToZone(src, false)
+                      }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(12, minmax(0, 1fr))',
+                        gap: 16,
+                        outline:
+                          editingHome && dragOverZone === 'main'
+                            ? '2px dashed var(--color-primary)'
+                            : undefined,
+                        borderRadius: 'var(--radius-lg)',
+                      }}
+                    >
+                      {mainIds.map((id) => renderBlockItem(id, false))}
+                    </div>
+
+                    {/* Optional Wide-Screen Right Sidebar (`layout.side`) */}
+                    {showSideColumn && (
+                      <div
+                        onDragOver={(e) => {
+                          if (!editingHome || !draggingBlockId) return
+                          e.preventDefault()
+                          setDragOverZone('side')
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverZone === 'side') setDragOverZone(null)
+                        }}
+                        onDrop={(e) => {
+                          if (!editingHome) return
+                          e.preventDefault()
+                          const src = draggingBlockId || e.dataTransfer.getData('text/plain')
+                          setDraggingBlockId(null)
+                          setDragOverZone(null)
+                          if (src) moveBlockToZone(src, true)
+                        }}
+                        style={{
+                          width: 340,
+                          flexShrink: 0,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 16,
+                          minHeight: editingHome ? 200 : undefined,
+                          padding: editingHome ? 10 : 0,
+                          borderRadius: 'var(--radius-lg)',
+                          border: editingHome
+                            ? `1.5px dashed ${dragOverZone === 'side' ? 'var(--color-primary)' : 'var(--color-hairline-strong)'}`
+                            : undefined,
+                          background:
+                            editingHome && dragOverZone === 'side'
+                              ? 'var(--color-primary-soft)'
+                              : undefined,
+                        }}
+                      >
+                        {sideIds.length === 0 && editingHome ? (
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              color: 'var(--color-muted)',
+                              textAlign: 'center',
+                              padding: '32px 12px',
+                            }}
+                          >
+                            拖拽卡片到此处放入右侧栏
+                          </div>
                         ) : (
-                          <SummaryBlockCard
-                            meta={meta || { id: blockId, module_id: blockId, title: blockId, default_span: span }}
-                            summary={summaryByModule.get(meta?.module_id || blockId)}
-                            onOpen={() => onNavigate({ module: meta?.module_id || blockId })}
-                          />
+                          sideIds.map((id) => renderBlockItem(id, true))
                         )}
                       </div>
-                    )
-                  })}
-              </div>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
-          ) : activeModuleUI?.Page ? (
-            <activeModuleUI.Page
-              ctx={makeContext(activeModuleUI.id)}
-              activeTab={activeTab}
-              activeRef={route.ref}
-              onSelectTab={(tab) => onNavigate({ module: activeModuleUI.id, tab })}
-              onClearRef={() => onNavigate({ module: activeModuleUI.id, tab: activeTab })}
-            />
-          ) : (
+          ) : null}
+
+          {/* Keep-Alive + Lazy Mounted Module Pages */}
+          {visitedModules.map((modId) => {
+            const mod = uiModuleMap.get(modId)
+            if (!mod || !isModuleEnabled(modId)) return null
+            let PageComp: React.ComponentType<WorkbenchPageProps> | null = mod.Page || null
+            if (!PageComp && mod.lazyPage) {
+              let cached = lazyPagesRef.current.get(modId)
+              if (!cached) {
+                cached = React.lazy(mod.lazyPage)
+                lazyPagesRef.current.set(modId, cached)
+              }
+              PageComp = cached
+            }
+            if (!PageComp) return null
+            const isCurrent = route.module === modId
+            const remembered = lastRouteByModRef.current.get(modId)
+            const modTab = isCurrent ? activeTab : remembered?.tab || mod.navItems?.[0]?.id || 'overview'
+            const modRef = isCurrent ? route.ref : remembered?.ref
+            return (
+              <div
+                key={modId}
+                style={
+                  isCurrent
+                    ? mod.fullBleed
+                      ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }
+                      : { display: 'block' }
+                    : { display: 'none' }
+                }
+              >
+                <Suspense
+                  fallback={
+                    <div style={{ padding: 32, textAlign: 'center', color: 'var(--color-muted)', fontSize: 13 }}>
+                      正在加载模块 {mod.title}…
+                    </div>
+                  }
+                >
+                  <PageComp
+                    ctx={makeContext(mod.id)}
+                    active={isCurrent}
+                    activeTab={modTab}
+                    activeRef={modRef}
+                    onSelectTab={(tab) => onNavigate({ module: mod.id, tab })}
+                    onClearRef={() => onNavigate({ module: mod.id, tab: modTab })}
+                  />
+                </Suspense>
+              </div>
+            )
+          })}
+
+          {route.module !== 'workspace' && (!activeModuleUI || (!activeModuleUI.Page && !activeModuleUI.lazyPage)) ? (
             <EmptyState
               title={`模块「${route.module}」尚未注册前端视图或已被停用`}
               hint="该模块可能仅提供后端 API / Broker 能力，或者尚未在前端入口传入 modules 列表。"
@@ -1113,7 +1451,7 @@ function ShellInner({
                 </button>
               }
             />
-          )}
+          ) : null}
           </div>
         </main>
       </div>

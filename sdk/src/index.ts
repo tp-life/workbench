@@ -203,6 +203,15 @@ export interface BrokerTopologySnapshot {
   }
 }
 
+/**
+ * Bidirectional Capability Broker client.
+ *
+ * Cross-module UI Delegation (Level-3) Convention:
+ * Modules that expose rich native interactive dialogs/pickers (such as `projects.open_task_editor.v1`)
+ * register a frontend capability via `ctx.capabilities.provide('<module>.open_<entity>.v1', handler)`
+ * inside `setup(ctx)` and return a Promise resolving to `{ saved: boolean; data?: T }` (or `null` if cancelled).
+ * Consumers check `ctx.capabilities.isAvailable(...)` and fall back gracefully when the provider is absent.
+ */
 export interface CapabilityBrokerClient {
   provide<Req = any, Res = any>(
     capabilityId: string,
@@ -213,6 +222,11 @@ export interface CapabilityBrokerClient {
   call<Req = any, Res = any>(capabilityId: string, input?: Req, opts?: { timeoutMs?: number }): Promise<Res>
   getTopology(): BrokerTopologySnapshot | null
   refreshTopology(): Promise<BrokerTopologySnapshot | null>
+}
+
+export interface CommandRegistryClient {
+  /** Dynamically registers commands into the host Command Palette (⌘K) until the returned cleanup is invoked. */
+  register(items: CommandSpec[]): CleanupFn
 }
 
 export interface SlotRegistryClient {
@@ -281,6 +295,7 @@ export interface WorkbenchModuleContext {
   readonly events: LiveEventClient
   readonly capabilities: CapabilityBrokerClient
   readonly slots: SlotRegistryClient
+  readonly commands: CommandRegistryClient
   readonly blobs: BlobStoreClient
   navigate(target: RouteTarget): void
   collection<T = Record<string, any>>(name: string): CollectionClient<T>
@@ -306,6 +321,8 @@ export interface WorkbenchPageProps {
   ctx: WorkbenchModuleContext
   activeTab: string
   activeRef?: string
+  /** True while this module page is currently visible; false while kept alive in the background. */
+  active?: boolean
   onSelectTab: (tab: string) => void
   onClearRef?: () => void
 }
@@ -315,6 +332,8 @@ export interface WorkbenchModuleUI {
   title: string
   subtitle?: string
   icon?: string
+  /** Optional custom React icon component for the primary rail (takes precedence over icon string lookup). */
+  iconComponent?: ComponentType<{ size?: number }>
   group?: string
   /** When true, Page renders full-bleed inside the shell stage (e.g. using ModuleSidebarLayout with its own stateful secondary sidebar). */
   fullBleed?: boolean
@@ -325,6 +344,8 @@ export interface WorkbenchModuleUI {
   /** Called once when the module is activated to register capabilities, background reminder listeners, or cross-module slot actions. */
   setup?: (ctx: WorkbenchModuleContext) => CleanupFn | void
   Page?: ComponentType<WorkbenchPageProps>
+  /** Optional code-split page loader; mounted lazily on first visit and kept alive across route switches. */
+  lazyPage?: () => Promise<{ default: ComponentType<WorkbenchPageProps> }>
   SettingsPane?: ComponentType<{ ctx: WorkbenchModuleContext }>
   HomeWidgets?: Record<string, ComponentType<{ ctx: WorkbenchModuleContext; span: number }>>
 }
