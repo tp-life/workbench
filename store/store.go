@@ -448,6 +448,10 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 	}
 	prefix := strings.ReplaceAll(moduleID, "-", "_") + "_"
 	altPrefix := moduleID + "_"
+	singularPrefix := ""
+	if strings.HasSuffix(moduleID, "s") && len(moduleID) > 2 {
+		singularPrefix = strings.ReplaceAll(strings.TrimSuffix(moduleID, "s"), "-", "_") + "_"
+	}
 
 	var current int
 	err := s.db.QueryRow(`SELECT version FROM _module_schema_versions WHERE module_id = ?`, moduleID).Scan(&current)
@@ -513,7 +517,7 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 		if beforeTables[tbl] {
 			continue
 		}
-		if !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) {
+		if tbl != moduleID && !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) && (singularPrefix == "" || !strings.HasPrefix(tbl, singularPrefix)) {
 			return fmt.Errorf("%w: module %q created table %q (must start with %q)", ErrNamespaceViolation, moduleID, tbl, prefix)
 		}
 	}
