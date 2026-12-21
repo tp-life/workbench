@@ -302,8 +302,7 @@ func TestSyncStateAndConflictOriginHelpers(t *testing.T) {
 		t.Fatalf("ListSyncStates mismatch: %+v err=%v", list, err)
 	}
 
-	_, err = st.DB().Exec(`INSERT INTO sync_conflicts(id, module, entity_type, entity_id, copy_id, local_json, remote_json, created_at)
-		VALUES ('c1', 'demo', 'item', 'orig-1', 'copy-1', '{}', '{}', CURRENT_TIMESTAMP)`)
+	err = st.AddSyncConflict(SyncConflict{ID: "c1", Module: "demo", EntityType: "item", EntityID: "orig-1", CopyID: "copy-1"})
 	if err != nil {
 		t.Fatalf("insert conflict: %v", err)
 	}

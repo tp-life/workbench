@@ -21,7 +21,7 @@ import (
 )
 
 // KernelSchemaVersion is the schema version of the pure Workbench Kernel tables.
-const KernelSchemaVersion = 1
+const KernelSchemaVersion = 2
 
 var (
 	ErrSchemaTooNew       = errors.New("database kernel schema was migrated by a newer application version")
@@ -73,6 +73,9 @@ type ActivityItem struct {
 }
 
 type Store struct {
+	// SyncTables is the sync engine's local ledger (state, outbox, cursors, conflicts).
+	*SyncTables
+
 	db              *sql.DB
 	cacheDB         *sql.DB
 	cipher          *crypto.Cipher
@@ -81,6 +84,7 @@ type Store struct {
 	settingsEncOnly bool
 	syncHook        func(mod, entityType, entityID string, deleted bool) error
 	beforeMigrate   func(moduleID string, db *sql.DB) error
+	syncDefaults    func() SyncSettings
 
 	hasFTS5     bool
 	recIDCol    string
@@ -295,25 +299,13 @@ CREATE TABLE IF NOT EXISTS sync_state (
     PRIMARY KEY (module, entity_type, entity_id)
 );
 
-CREATE TABLE IF NOT EXISTS sync_outbox (
-    module      TEXT NOT NULL,
-    entity_type TEXT NOT NULL,
-    entity_id   TEXT NOT NULL,
-    deleted     INTEGER NOT NULL DEFAULT 0,
-    queued_at   DATETIME NOT NULL,
-    PRIMARY KEY (module, entity_type, entity_id)
-);
-
-CREATE TABLE IF NOT EXISTS sync_conflicts (
-    id          TEXT PRIMARY KEY,
-    module      TEXT NOT NULL,
-    entity_type TEXT NOT NULL,
-    entity_id   TEXT NOT NULL,
-    copy_id     TEXT NOT NULL DEFAULT '',
-    local_json  TEXT NOT NULL,
-    remote_json TEXT NOT NULL,
-    created_at  DATETIME NOT NULL,
-    resolved_at DATETIME
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    module           TEXT NOT NULL,
+    remote_device_id TEXT NOT NULL,
+    last_seq         INTEGER NOT NULL DEFAULT 0,
+    last_snapshot    TEXT NOT NULL DEFAULT '',
+    updated_at       DATETIME NOT NULL,
+    PRIMARY KEY (module, remote_device_id)
 );
 
 CREATE TABLE IF NOT EXISTS plugins (
@@ -392,6 +384,20 @@ CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_
 	if _, err := s.db.Exec(kernelDDL); err != nil {
 		return fmt.Errorf("migrate kernel tables: %w", err)
 	}
+	if err := s.migrateSyncLedger(); err != nil {
+		return fmt.Errorf("migrate sync ledger: %w", err)
+	}
+	s.SyncTables = NewSyncTables(s.db, s.cipher)
+	s.SyncTables.SetDeviceIDFunc(func() string {
+		if s.cipher == nil {
+			return ""
+		}
+		cfg, err := s.GetSyncSettings()
+		if err != nil {
+			return ""
+		}
+		return cfg.DeviceID
+	})
 
 	// Detect existing Dashbord flagship column names if opened against an upgraded dashbord.db.
 	setCols := s.tableColumns("app_settings")
@@ -557,61 +563,12 @@ func (s *Store) listUserTables() (map[string]bool, error) {
 }
 
 // RecordSyncChange queues an outbox entry and marks sync_state dirty (AGENTS.md §1.2 #1).
-// Never call this from SyncApply* replay methods.
+// Never call this from SyncApply* replay methods. A host-provided WithSyncHook takes precedence.
 func (s *Store) RecordSyncChange(mod, entityType, entityID string, deleted bool) error {
 	if s.syncHook != nil {
 		return s.syncHook(mod, entityType, entityID, deleted)
 	}
-	now := time.Now().UTC()
-	delInt := 0
-	if deleted {
-		delInt = 1
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(`
-		INSERT INTO sync_outbox(module, entity_type, entity_id, deleted, queued_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
-			deleted = excluded.deleted,
-			queued_at = excluded.queued_at
-	`, mod, entityType, entityID, delInt, now)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	_, err = tx.Exec(`
-		INSERT INTO sync_state(module, entity_type, entity_id, local_dirty, deleted, updated_at)
-		VALUES (?, ?, ?, 1, ?, ?)
-		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
-			local_dirty = 1,
-			deleted = excluded.deleted,
-			updated_at = excluded.updated_at
-	`, mod, entityType, entityID, delInt, now)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
-
-// PendingOutboxCount returns the number of queued sync_outbox rows for module (implements synctest.OutboxInspector).
-func (s *Store) PendingOutboxCount(module string) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(1) FROM sync_outbox WHERE module = ?`, module).Scan(&n)
-	return n, err
-}
-
-// ClearOutbox removes all queued sync_outbox entries for module (or all modules when empty).
-func (s *Store) ClearOutbox(module string) error {
-	if module == "" {
-		_, err := s.db.Exec(`DELETE FROM sync_outbox`)
-		return err
-	}
-	_, err := s.db.Exec(`DELETE FROM sync_outbox WHERE module = ?`, module)
-	return err
+	return s.SyncTables.RecordSyncChange(mod, entityType, entityID, deleted)
 }
 
 // ---------------- Settings, Auth & Layout Helpers ----------------
@@ -762,107 +719,6 @@ func (s *Store) HasSetting(key string) (bool, error) {
 	return err == nil, err
 }
 
-// GetSyncState returns the per-entity sync baseline or (nil, nil) if not yet recorded.
-func (s *Store) GetSyncState(module, entityType, entityID string) (*SyncState, error) {
-	var st SyncState
-	var fieldJSON string
-	var dirty, del int
-	err := s.db.QueryRow(`SELECT module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at
-		FROM sync_state WHERE module=? AND entity_type=? AND entity_id=?`, module, entityType, entityID).
-		Scan(&st.Module, &st.EntityType, &st.EntityID, &st.BaseHash, &st.BaseHLC, &fieldJSON, &dirty, &st.LocalHLC, &del, &st.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	st.LocalDirty = dirty != 0
-	st.Deleted = del != 0
-	st.FieldHLCs = map[string]string{}
-	if fieldJSON != "" {
-		_ = json.Unmarshal([]byte(fieldJSON), &st.FieldHLCs)
-	}
-	return &st, nil
-}
-
-// ListSyncStates returns all sync_state entries recorded for a module.
-func (s *Store) ListSyncStates(module string) ([]SyncState, error) {
-	rows, err := s.db.Query(`SELECT module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at
-		FROM sync_state WHERE module=?`, module)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SyncState
-	for rows.Next() {
-		var st SyncState
-		var fieldJSON string
-		var dirty, del int
-		if err := rows.Scan(&st.Module, &st.EntityType, &st.EntityID, &st.BaseHash, &st.BaseHLC, &fieldJSON, &dirty, &st.LocalHLC, &del, &st.UpdatedAt); err != nil {
-			return nil, err
-		}
-		st.LocalDirty = dirty != 0
-		st.Deleted = del != 0
-		st.FieldHLCs = map[string]string{}
-		if fieldJSON != "" {
-			_ = json.Unmarshal([]byte(fieldJSON), &st.FieldHLCs)
-		}
-		out = append(out, st)
-	}
-	return out, rows.Err()
-}
-
-// UpsertSyncState saves or updates one entity's baseline sync_state row.
-func (s *Store) UpsertSyncState(st SyncState) error {
-	if st.FieldHLCs == nil {
-		st.FieldHLCs = map[string]string{}
-	}
-	rawFields, _ := json.Marshal(st.FieldHLCs)
-	now := time.Now().UTC()
-	dirtyInt := 0
-	if st.LocalDirty {
-		dirtyInt = 1
-	}
-	delInt := 0
-	if st.Deleted {
-		delInt = 1
-	}
-	_, err := s.db.Exec(`
-		INSERT INTO sync_state (module, entity_type, entity_id, base_hash, base_hlc, field_hlcs, local_dirty, local_hlc, deleted, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(module, entity_type, entity_id) DO UPDATE SET
-			base_hash=excluded.base_hash,
-			base_hlc=excluded.base_hlc,
-			field_hlcs=excluded.field_hlcs,
-			local_dirty=excluded.local_dirty,
-			local_hlc=excluded.local_hlc,
-			deleted=excluded.deleted,
-			updated_at=excluded.updated_at
-	`, st.Module, st.EntityType, st.EntityID, st.BaseHash, st.BaseHLC, string(rawFields), dirtyInt, st.LocalHLC, delInt, now)
-	return err
-}
-
-// BackfillSyncFieldHLCs atomically persists baseline field_hlcs only while the row still matches
-// the observed clean base_hash/base_hlc (preventing races with concurrent local writes).
-func (s *Store) BackfillSyncFieldHLCs(st SyncState) {
-	raw, err := json.Marshal(st.FieldHLCs)
-	if err != nil {
-		return
-	}
-	_, _ = s.db.Exec(`UPDATE sync_state SET field_hlcs=? WHERE module=? AND entity_type=? AND entity_id=? AND base_hash=? AND base_hlc=? AND local_dirty=0`,
-		string(raw), st.Module, st.EntityType, st.EntityID, st.BaseHash, st.BaseHLC)
-}
-
-// FindSyncConflictOrigin looks up the original entity_id for a materialized conflict copy_id.
-func (s *Store) FindSyncConflictOrigin(module, entityType, copyID string) (string, error) {
-	var orig string
-	err := s.db.QueryRow(`SELECT entity_id FROM sync_conflicts WHERE module=? AND entity_type=? AND copy_id=? LIMIT 1`, module, entityType, copyID).Scan(&orig)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return orig, err
-}
-
 func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {
 	raw, ok, err := s.GetSetting("workbench_layout")
 	if err != nil || !ok || raw == "" {
@@ -940,4 +796,96 @@ func (s *Store) ListActivity(limit int) ([]ActivityItem, int, error) {
 func (s *Store) MarkAllActivityRead() error {
 	_, err := s.db.Exec(`UPDATE activity_events SET is_read = 1 WHERE is_read = 0`)
 	return err
+}
+
+// syncLedgerDDL matches flagship Dashbord's sync tables column for column, so one SyncTables
+// implementation serves both. (Flagship keeps its own CREATE text: its schema fingerprint covers it.)
+const syncLedgerDDL = `
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    module      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    hlc         TEXT NOT NULL DEFAULT '',
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    created_at  DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_mod ON sync_outbox(module, id);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id                 TEXT PRIMARY KEY,
+    module             TEXT NOT NULL,
+    entity_type        TEXT NOT NULL,
+    entity_id          TEXT NOT NULL,
+    copy_id            TEXT NOT NULL DEFAULT '',
+    kind               TEXT NOT NULL DEFAULT 'edit_conflict',
+    winner             TEXT NOT NULL DEFAULT '',
+    summary            TEXT NOT NULL DEFAULT '',
+    payload_json       TEXT NOT NULL DEFAULT '',
+    local_payload      TEXT NOT NULL DEFAULT '',
+    remote_payload     TEXT NOT NULL DEFAULT '',
+    local_hlc          TEXT NOT NULL DEFAULT '',
+    remote_hlc         TEXT NOT NULL DEFAULT '',
+    remote_device_name TEXT NOT NULL DEFAULT '',
+    resolved           INTEGER NOT NULL DEFAULT 0,
+    resolution         TEXT NOT NULL DEFAULT '',
+    resolved_at        DATETIME,
+    created_at         DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved, created_at DESC);
+`
+
+// migrateSyncLedger creates the sync ledger tables and upgrades kernel v1 shapes (deduplicated
+// outbox keyed by entity, conflicts with local_json/remote_json). It decides by columns, not by
+// user_version, so a flagship database (already in the current shape) is never touched.
+func (s *Store) migrateSyncLedger() error {
+	outCols := s.tableColumns("sync_outbox")
+	conCols := s.tableColumns("sync_conflicts")
+	oldOutbox := len(outCols) > 0 && !outCols["id"]
+	oldConflicts := len(conCols) > 0 && !conCols["kind"]
+	if !oldOutbox && !oldConflicts {
+		_, err := s.db.Exec(syncLedgerDDL)
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if oldOutbox {
+		if _, err := tx.Exec(`ALTER TABLE sync_outbox RENAME TO _sync_outbox_v1`); err != nil {
+			return err
+		}
+	}
+	if oldConflicts {
+		if _, err := tx.Exec(`ALTER TABLE sync_conflicts RENAME TO _sync_conflicts_v1`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(syncLedgerDDL); err != nil {
+		return err
+	}
+	if oldOutbox {
+		if _, err := tx.Exec(`INSERT INTO sync_outbox (module, entity_type, entity_id, hlc, deleted, created_at)
+			SELECT module, entity_type, entity_id, '', deleted, queued_at FROM _sync_outbox_v1 ORDER BY queued_at`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE _sync_outbox_v1`); err != nil {
+			return err
+		}
+	}
+	if oldConflicts {
+		copyCol := "''"
+		if conCols["copy_id"] {
+			copyCol = "copy_id"
+		}
+		if _, err := tx.Exec(`INSERT INTO sync_conflicts (id, module, entity_type, entity_id, copy_id, local_payload, remote_payload, resolved, resolved_at, created_at)
+			SELECT id, module, entity_type, entity_id, ` + copyCol + `, local_json, remote_json, CASE WHEN resolved_at IS NULL THEN 0 ELSE 1 END, resolved_at, created_at FROM _sync_conflicts_v1`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE _sync_conflicts_v1`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
