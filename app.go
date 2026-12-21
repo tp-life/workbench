@@ -259,6 +259,7 @@ func (a *App) BuildHandler() http.Handler {
 			DataDir:       a.brand.DataDir,
 		}, a.store, a.bus, a.broker, ws, mods...)
 		srv.AllowedHosts = a.brand.AllowedHosts
+		srv.TrustedProxies = core.ParseTrustedProxies(a.brand.TrustedProxies)
 		srv.WebFS = a.brand.WebFS
 		a.server = srv
 	}

@@ -52,28 +52,25 @@ type BrandInfo struct {
 }
 
 type Server struct {
-	Brand        BrandInfo
-	AllowedHosts []string
-	WebFS        fs.FS
-	Store        *store.Store
-	Bus          *events.Bus
-	Broker       *broker.Broker
-	Blobs        *moduledata.Service
-	Extensions   *extensions.Host
-	Workspace    *workspace.Engine
-	Modules      []module.Module
+	Brand          BrandInfo
+	AllowedHosts   []string
+	TrustedProxies []*net.IPNet
+	Idempotency    IdempotencyStore
+	WebFS          fs.FS
+	Store          *store.Store
+	Bus            *events.Bus
+	Broker         *broker.Broker
+	Blobs          *moduledata.Service
+	Extensions     *extensions.Host
+	Workspace      *workspace.Engine
+	Modules        []module.Module
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
-	loginFails   map[string][]time.Time
+	loginLimiter LoginLimiter
 	setupToken   string
 	disabledMods map[string]bool
 }
-
-const (
-	loginRateWindow  = 5 * time.Minute
-	loginMaxFailures = 10
-)
 
 func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, ws *workspace.Engine, mods ...module.Module) *Server {
 	ext := extensions.New(st, brk, bus, brand.DataDir)
@@ -90,7 +87,6 @@ func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, 
 		Workspace:    ws,
 		Modules:      mods,
 		sessions:     make(map[string]time.Time),
-		loginFails:   make(map[string][]time.Time),
 		disabledMods: make(map[string]bool),
 	}
 	if raw, ok, _ := st.GetSetting("disabled_modules"); ok && raw != "" {
@@ -147,6 +143,9 @@ func (s *Server) Router() http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(s.authMiddleware)
+		if s.Idempotency != nil {
+			r.Use(NewIdempotencyMiddleware(s.Idempotency))
+		}
 
 		r.Get("/host", s.handleHostInfo)
 		r.Get("/modules", s.handleListModules)
@@ -222,21 +221,7 @@ func (s *Server) moduleGate(moduleID string) func(http.Handler) http.Handler {
 
 func (s *Server) hostAndOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		host = strings.Trim(host, "[]")
-		allowed := strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil
-		if !allowed {
-			for _, extra := range s.AllowedHosts {
-				if strings.EqualFold(host, extra) {
-					allowed = true
-					break
-				}
-			}
-		}
-		if !allowed {
+		if !IsAllowedHost(r.Host, s.AllowedHosts) {
 			http.Error(w, "forbidden host header (DNS rebinding guard)", http.StatusForbidden)
 			return
 		}
@@ -314,59 +299,13 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func clientRateKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	if strings.TrimSpace(r.RemoteAddr) != "" {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return "local"
-}
-
-func isSecureRequest(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-}
-
-func (s *Server) isLoginRateLimited(ip string, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cutoff := now.Add(-loginRateWindow)
-	prev := s.loginFails[ip]
-	kept := prev[:0]
-	for _, t := range prev {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) == 0 {
-		delete(s.loginFails, ip)
-	} else {
-		s.loginFails[ip] = kept
-	}
-	return len(kept) >= loginMaxFailures
-}
-
-func (s *Server) recordLoginFailure(ip string, now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.loginFails[ip] = append(s.loginFails[ip], now)
-}
-
-func (s *Server) clearLoginFailures(ip string) {
-	s.mu.Lock()
-	delete(s.loginFails, ip)
-	s.mu.Unlock()
-}
-
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	ip := clientRateKey(r)
-	if s.isLoginRateLimited(ip, now) {
+	ip := ClientIP(r, s.TrustedProxies)
+	if ip == "" {
+		ip = "local"
+	}
+	if s.loginLimiter.BlockedFor(ip) > 0 {
 		httpx.WriteErr(w, http.StatusTooManyRequests, errors.New("登录尝试过于频繁，请稍后再试"))
 		return
 	}
@@ -396,11 +335,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		okLogin = true
 	}
 	if !okLogin {
-		s.recordLoginFailure(ip, now)
+		s.loginLimiter.Fail(ip)
 		httpx.WriteErr(w, http.StatusUnauthorized, errors.New("访问口令不正确"))
 		return
 	}
-	s.clearLoginFailures(ip)
+	s.loginLimiter.Reset(ip)
 	_ = usedSetupToken
 
 	raw := make([]byte, 32)
@@ -426,7 +365,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   IsSecureRequest(r, s.TrustedProxies),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  exp,
 	})
@@ -448,7 +387,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   IsSecureRequest(r, s.TrustedProxies),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
