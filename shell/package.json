@@ -1,15 +1,28 @@
 {
   "name": "@workbench/shell",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "exports": {
-    ".": "./src/index.tsx",
-    "./standalone": "./src/standalone.tsx"
+  "publishConfig": {
+    "access": "public"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./standalone": {
+      "types": "./dist/standalone.d.ts",
+      "import": "./dist/standalone.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "dependencies": {
-    "@workbench/sdk": "workspace:*",
-    "@workbench/ui": "workspace:*"
+    "@workbench/sdk": "^0.1.0",
+    "@workbench/ui": "^0.1.0"
   },
   "peerDependencies": {
     "lucide-react": "^0.468.0",
