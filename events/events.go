@@ -94,6 +94,18 @@ type Event struct {
 
 type Handler func(ctx context.Context, ev Event) (string, error)
 
+// Delivery is one subscriber handler invocation recorded in the bus delivery log.
+type Delivery struct {
+	At         time.Time `json:"at"`
+	Type       string    `json:"type"`
+	Source     string    `json:"source"`
+	Summary    string    `json:"summary"`
+	Subscriber string    `json:"subscriber"`
+	OK         bool      `json:"ok"`
+	Message    string    `json:"message"`
+	Duration   string    `json:"duration"`
+}
+
 type subscription struct {
 	name    string
 	handler Handler
@@ -101,18 +113,21 @@ type subscription struct {
 
 const (
 	ringCapacity   = 256
-	handlerTimeout = 30 * time.Second
+	maxDeliveryLog = 200
+	handlerTimeout = 2 * time.Minute
 )
 
 type Bus struct {
-	seq     atomic.Int64
-	mu      sync.RWMutex
-	subs    map[string][]subscription
-	taps    []func(Event)
-	ring    []Event
-	clients map[chan Event]struct{}
-	closed  bool
-	wg      sync.WaitGroup
+	seq        atomic.Int64
+	mu         sync.RWMutex
+	subs       map[string][]subscription
+	taps       []func(Event)
+	deliveryFn []func(Delivery)
+	log        []Delivery
+	ring       []Event
+	clients    map[chan Event]struct{}
+	closed     bool
+	wg         sync.WaitGroup
 }
 
 func New() *Bus {
@@ -125,6 +140,14 @@ func New() *Bus {
 func (b *Bus) Tap(fn func(Event)) {
 	b.mu.Lock()
 	b.taps = append(b.taps, fn)
+	b.mu.Unlock()
+}
+
+// OnDelivery registers fn to observe every recorded subscriber delivery.
+// It is called from the delivering goroutine and must not block.
+func (b *Bus) OnDelivery(fn func(Delivery)) {
+	b.mu.Lock()
+	b.deliveryFn = append(b.deliveryFn, fn)
 	b.mu.Unlock()
 }
 
@@ -167,21 +190,66 @@ func (b *Bus) Publish(ev Event) {
 	}
 	for _, s := range subs {
 		b.wg.Add(1)
-		go func(s subscription) {
-			defer b.wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), handlerTimeout)
-			defer cancel()
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("[workbench/events] subscriber %s panic: %v", s.name, r)
-				}
-			}()
-			if _, err := s.handler(ctx, ev); err != nil {
-				log.Printf("[workbench/events] %s -> %s error: %v", ev.Type, s.name, err)
-			}
-		}(s)
+		go b.deliver(ev, s)
 	}
 }
+
+func (b *Bus) deliver(ev Event, s subscription) {
+	defer b.wg.Done()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), handlerTimeout)
+	defer cancel()
+
+	var msg string
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("订阅方异常: %v", r)
+			}
+		}()
+		msg, err = s.handler(ctx, ev)
+	}()
+
+	d := Delivery{
+		At:         start,
+		Type:       ev.Type,
+		Source:     ev.Source,
+		Summary:    ev.Summary,
+		Subscriber: s.name,
+		OK:         err == nil,
+		Message:    msg,
+		Duration:   time.Since(start).Round(time.Millisecond).String(),
+	}
+	if err != nil {
+		d.Message = err.Error()
+		log.Printf("[workbench/events] %s -> %s error: %v", ev.Type, s.name, err)
+	}
+	b.mu.Lock()
+	b.log = append(b.log, d)
+	if len(b.log) > maxDeliveryLog {
+		b.log = append([]Delivery(nil), b.log[len(b.log)-maxDeliveryLog:]...)
+	}
+	fns := append([]func(Delivery){}, b.deliveryFn...)
+	b.mu.Unlock()
+	for _, fn := range fns {
+		fn(d)
+	}
+}
+
+// Log returns recorded subscriber deliveries, newest first.
+func (b *Bus) Log() []Delivery {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]Delivery, len(b.log))
+	for i, d := range b.log {
+		out[len(b.log)-1-i] = d
+	}
+	return out
+}
+
+// Wait blocks until all in-flight subscriber deliveries finish.
+func (b *Bus) Wait() { b.wg.Wait() }
 
 // ServeSSE streams real-time events over /api/events/stream with Last-Event-ID replay.
 func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
