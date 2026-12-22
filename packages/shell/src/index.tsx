@@ -2,9 +2,11 @@ import React from 'react'
 import { createRoot } from 'react-dom/client'
 import '@workbench/ui/styles.css'
 import type { BrandPayload, WorkbenchModuleUI } from '@workbench/sdk'
-import { WorkbenchRoot } from './ShellApp'
+import { WorkbenchRoot, type SettingsTab } from './ShellApp'
 
-export { WorkbenchRoot } from './ShellApp'
+export { WorkbenchRoot, type SettingsTab } from './ShellApp'
+export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
+export { ModuleDataPane, type ModuleCollectionStat } from './ModuleDataPane'
 export { MediaProvider, useMedia } from './media'
 export { HostUIProvider, useHostUI } from './hostUI'
 export { WorkbenchBrokerRuntime } from './broker'
@@ -39,6 +41,8 @@ export { isMac, modKey } from './platform'
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]
   brandOverride?: Partial<BrandPayload>
+  /** Host-specific settings pages appended to the settings center (e.g. desktop, SSH keys). */
+  extraSettingsTabs?: SettingsTab[]
 }
 
 export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
@@ -51,7 +55,7 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
         throw new Error(`Workbench mount target not found: ${String(selectorOrEl)}`)
       }
       const root = createRoot(target)
-      root.render(<WorkbenchRoot modules={modules} brandOverride={options.brandOverride} />)
+      root.render(<WorkbenchRoot modules={modules} brandOverride={options.brandOverride} extraSettingsTabs={options.extraSettingsTabs} />)
       return root
     },
   }

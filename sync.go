@@ -1,6 +1,9 @@
 package workbench
 
 import (
+	"encoding/json"
+	"github.com/tp-life/workbench/ai"
+	"github.com/tp-life/workbench/core"
 	"sort"
 
 	"github.com/tp-life/workbench/events"
@@ -11,7 +14,7 @@ import (
 // newSyncEngine builds the sync engine over the kernel store once every module is registered: the
 // first GetSyncSettings persists the default module selection, so it must see all adapters.
 func (a *App) newSyncEngine() *syncer.Engine {
-	adapters := append([]syncer.Adapter{syncer.NewRecordsAdapter(a.store)}, a.syncAdapters...)
+	adapters := append([]syncer.Adapter{syncer.NewRecordsAdapter(a.store), a.Preferences()}, a.syncAdapters...)
 	meta := map[string]syncer.ModuleMeta{}
 	for i, ad := range adapters {
 		m := syncer.ModuleMeta{ID: ad.Module(), Title: ad.Module(), Order: i}
@@ -65,6 +68,36 @@ func (a *App) newSyncEngine() *syncer.Engine {
 	return eng
 }
 
+// Kernel preference spec orders (hosts interleave their own specs by Order).
+const (
+	PrefOrderAI             = 40
+	PrefOrderLayout         = 70
+	PrefOrderModuleSettings = 130
+)
+
+// Preferences returns the "preferences" sync adapter. It carries the kernel's own items — AI
+// settings, the home layout and module settings — and hosts Register more PrefEntitySpecs on it
+// before Run (a spec with the same ID replaces the kernel's).
+func (a *App) Preferences() *syncer.PreferencesAdapter {
+	if a.prefs == nil {
+		a.prefs = syncer.NewPreferencesAdapter(func(mod, et, id string, del bool) { _ = a.store.RecordSyncChange(mod, et, id, del) },
+			syncer.KernelLayoutPrefSpec(a.store, PrefOrderLayout),
+			core.ModuleSettingsPrefSpec(a.store, PrefOrderModuleSettings),
+		)
+		if a.ai != nil {
+			k := ai.NewKernelSettings(a.store)
+			a.prefs.Register(AIPrefSpec(PrefOrderAI,
+				func() bool { _, ok, _ := a.store.GetSealedSetting(ai.SettingsKey); return ok },
+				k.GetAISettings,
+				func(in ai.Settings, includeSecrets bool) error {
+					cur, _ := k.GetAISettings()
+					return k.SyncSaveAISettings(ai.PrepareSync(cur, in, includeSecrets))
+				}))
+		}
+	}
+	return a.prefs
+}
+
 // publishSyncNotice turns engine notices into kernel events (activity feed + SSE refresh).
 func (a *App) publishSyncNotice(n syncer.Notice) {
 	if a.bus == nil {
@@ -89,5 +122,37 @@ func (a *App) publishSyncNotice(n syncer.Notice) {
 			a.bus.Publish(events.Event{Type: events.TypeModuleDataChanged, Source: "sync",
 				Payload: map[string]string{"source": "sync"}})
 		}
+		if n.Module == syncer.PreferencesModule {
+			// Settings panes (AI, module settings) and the home layout reload on this.
+			a.bus.Publish(events.Event{Type: "preferences.changed", Source: "sync",
+				Payload: map[string]string{"source": "sync"}})
+		}
+	}
+}
+
+// AIPrefSpec is the "ai" preference spec (payload ai.SyncPayload). stored reports whether settings
+// were ever saved; get returns them with keys; syncSave stores remote settings without emitting to
+// outbox, keeping the device's own keys unless includeSecrets.
+func AIPrefSpec(order int, stored func() bool, get func() (ai.Settings, error), syncSave func(in ai.Settings, includeSecrets bool) error) syncer.PrefEntitySpec {
+	return syncer.PrefEntitySpec{
+		ID: ai.SettingsKey, Label: "AI 模型配置", Order: order,
+		Export: func(opts syncer.ExportOpts) (any, bool, error) {
+			if !stored() {
+				return nil, false, nil
+			}
+			c, err := get()
+			if err != nil {
+				return nil, false, err
+			}
+			return ai.ToSyncPayload(c, opts.IncludeCredentials), true, nil
+		},
+		Apply: func(raw json.RawMessage, opts syncer.ApplyOpts) (bool, error) {
+			var p ai.SyncPayload
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return false, err
+			}
+			err := syncSave(p.Settings(), opts.IncludeCredentials && p.HasSecrets)
+			return err == nil, err
+		},
 	}
 }

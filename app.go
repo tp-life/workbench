@@ -13,12 +13,14 @@ import (
 
 	"github.com/tp-life/workbench/activity"
 	"github.com/tp-life/workbench/ai"
+	"github.com/tp-life/workbench/apitokens"
 	"github.com/tp-life/workbench/broker"
 	"github.com/tp-life/workbench/core"
 	"github.com/tp-life/workbench/crypto"
 	"github.com/tp-life/workbench/datadir"
 	"github.com/tp-life/workbench/events"
 	"github.com/tp-life/workbench/extensions"
+	"github.com/tp-life/workbench/features"
 	"github.com/tp-life/workbench/module"
 	"github.com/tp-life/workbench/moduledata"
 	"github.com/tp-life/workbench/store"
@@ -38,6 +40,9 @@ type options struct {
 	syncSetup     func(*syncer.Engine)
 	activitySetup func(*activity.Hub)
 	noAI          bool
+	tokenPrefix   string
+	featureCat    []features.Feature
+	capRules      []features.CapRule
 }
 
 // WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
@@ -73,6 +78,30 @@ func WithMasterKeyFD(fd int) Option {
 }
 
 // WithExtraHomeBlocks registers declarative home blocks from a distro.json manifest.
+// WithTokenPrefix sets the prefix of issued API tokens (default apitokens.DefaultPrefix). Changing it
+// later invalidates every issued token.
+func WithTokenPrefix(prefix string) Option {
+	return func(o *options) { o.tokenPrefix = prefix }
+}
+
+// WithFeatures declares per-device module switches (GET/PUT /api/features, persisted machine-local
+// in features_local). Modules in the catalog are gated by their switch and their Lifecycle is
+// started/stopped on toggle.
+func WithFeatures(catalog ...features.Feature) Option {
+	return func(o *options) { o.featureCat = append(o.featureCat, catalog...) }
+}
+
+// WithCapRules maps /api routes to host capabilities (403 capability_unavailable when missing).
+// Modules may also declare rules by implementing CapRuleProvider.
+func WithCapRules(rules ...features.CapRule) Option {
+	return func(o *options) { o.capRules = append(o.capRules, rules...) }
+}
+
+// CapRuleProvider is implemented by modules whose routes need a host capability.
+type CapRuleProvider interface {
+	CapabilityRules() []features.CapRule
+}
+
 // WithoutAI disables the built-in AI service (no /api/ai/* routes, App.AI() returns nil).
 func WithoutAI() Option {
 	return func(o *options) { o.noAI = true }
@@ -97,10 +126,14 @@ type App struct {
 	bus          *events.Bus
 	activity     *activity.Hub
 	ai           *ai.Service
+	tokens       *apitokens.Service
+	caps         *features.Capabilities
+	features     *features.Registry
 	broker       *broker.Broker
 	mods         []module.Module
 	syncAdapters []syncer.Adapter
 	sync         *syncer.Engine
+	prefs        *syncer.PreferencesAdapter
 	opts         options
 
 	server *core.Server
@@ -179,6 +212,17 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 		activity: hub,
 		opts:     o,
 	}
+	app.tokens = apitokens.New(st.DB())
+	app.tokens.Prefix = o.tokenPrefix
+	if err := app.tokens.Migrate(); err != nil {
+		st.Close()
+		lock.Release()
+		return nil, fmt.Errorf("migrate api tokens: %w", err)
+	}
+	app.caps = features.NewCapabilities(resolved.IsServer(), resolved.AllowExec)
+	if len(o.featureCat) > 0 {
+		app.features = features.New(features.NewKernelLocal(st), bus, o.featureCat...)
+	}
 	if !o.noAI {
 		app.ai = ai.New(ai.NewKernelSettings(st))
 		app.mods = append(app.mods, app.ai)
@@ -206,7 +250,18 @@ func (a *App) Activity() *activity.Hub { return a.activity }
 
 // AI returns the shared AI service (nil with WithoutAI). Register extra providers on it before
 // Run, e.g. github.com/tp-life/workbench/ai/anthropic.Register(app.AI()).
-func (a *App) AI() *ai.Service              { return a.ai }
+func (a *App) AI() *ai.Service { return a.ai }
+
+// Tokens returns the scoped API token service (scopes come from modules implementing
+// apitokens.ScopeProvider, or AddScopes/AddRoutes before Run).
+func (a *App) Tokens() *apitokens.Service { return a.tokens }
+
+// Capabilities returns the host capability registry; register probes before Run.
+func (a *App) Capabilities() *features.Capabilities { return a.caps }
+
+// Features returns the per-device module switch registry (nil without WithFeatures).
+func (a *App) Features() *features.Registry { return a.features }
+
 func (a *App) Broker() *broker.Broker       { return a.broker }
 func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
 func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }
@@ -281,6 +336,22 @@ func (a *App) BuildHandler() http.Handler {
 		srv.TrustedProxies = core.ParseTrustedProxies(a.brand.TrustedProxies)
 		srv.WebFS = a.brand.WebFS
 		srv.Activity = a.activity
+		srv.Tokens = a.tokens
+		srv.Capabilities = a.caps
+		srv.Features = a.features
+		rules := append([]features.CapRule(nil), a.opts.capRules...)
+		for _, m := range a.mods {
+			if sp, ok := m.(apitokens.ScopeProvider); ok {
+				a.tokens.Register(sp)
+			}
+			if cp, ok := m.(CapRuleProvider); ok {
+				rules = append(rules, cp.CapabilityRules()...)
+			}
+			if lc, ok := m.(module.Lifecycle); ok && a.features.Has(m.ID()) {
+				a.features.Bind(m.ID(), lc)
+			}
+		}
+		srv.APIMiddleware = append(srv.APIMiddleware, features.NewCapGate(a.caps, rules...).Middleware)
 		a.server = srv
 	}
 	return a.server.Router()

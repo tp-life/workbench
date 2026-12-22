@@ -257,12 +257,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    token_hash  TEXT NOT NULL UNIQUE,
-    scopes_json TEXT NOT NULL DEFAULT '[]',
-    created_at  DATETIME NOT NULL,
-    last_used   DATETIME
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    hint         TEXT NOT NULL DEFAULT '',
+    token_hash   TEXT NOT NULL UNIQUE,
+    scopes       TEXT NOT NULL DEFAULT '',
+    created_at   DATETIME NOT NULL,
+    last_used_at DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -737,12 +738,22 @@ func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {
 	return l, nil
 }
 
+// SaveWorkbenchLayout stores the home layout and queues the ("preferences", "pref",
+// "workbench_layout") sync change (the entity the preferences adapter exports).
 func (s *Store) SaveWorkbenchLayout(l WorkbenchLayout) error {
+	if err := s.SyncSaveWorkbenchLayout(l); err != nil {
+		return err
+	}
+	return s.RecordSyncChange("preferences", "pref", "workbench_layout", false)
+}
+
+// SyncSaveWorkbenchLayout stores the home layout without emitting to sync_outbox (sync apply path).
+func (s *Store) SyncSaveWorkbenchLayout(l WorkbenchLayout) error {
 	raw, err := json.Marshal(l)
 	if err != nil {
 		return err
 	}
-	return s.PutSetting("workbench_layout", string(raw), true)
+	return s.SyncPutSetting("workbench_layout", string(raw))
 }
 
 func (s *Store) AppendActivity(evType, source, severity, summary, detail, linkJSON string) error {

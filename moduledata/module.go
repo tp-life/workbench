@@ -160,6 +160,9 @@ func (s *Service) Mount(r chi.Router) {
 			httpx.WriteErr(w, http.StatusInternalServerError, err)
 			return
 		}
+		if stats == nil {
+			stats = []store.ModuleCollectionStat{}
+		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"collections":        stats,
 			"synced_quota_bytes": store.MaxSyncedQuotaBytes,

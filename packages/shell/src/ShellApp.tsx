@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -50,6 +50,8 @@ import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
 import { SyncSettingsPane } from './SyncSettingsPane'
 import { AISettingsPane } from './AISettingsPane'
+import { APITokensPane } from './APITokensPane'
+import { ModuleDataPane } from './ModuleDataPane'
 import { applyThemeToDom } from './theme'
 
 interface BackendSettingField {
@@ -246,6 +248,15 @@ function createBlobClient(moduleId: string): BlobStoreClient {
   }
 }
 
+/** An extra page in the settings center, contributed by the host distribution. */
+export interface SettingsTab {
+  id: string
+  label: string
+  /** Dialog width while this tab is open (default 700). */
+  maxWidth?: number
+  render: (ctx: { close: () => void; notify: (msg: string, isError?: boolean) => void }) => ReactNode
+}
+
 function ShellInner({
   brand,
   modules,
@@ -256,7 +267,9 @@ function ShellInner({
   onLoggedOut,
   route,
   onNavigate,
+  extraSettingsTabs = [],
 }: {
+  extraSettingsTabs?: SettingsTab[]
   brand: BrandPayload
   modules: WorkbenchModuleUI[]
   theme: 'light' | 'dark'
@@ -285,7 +298,7 @@ function ShellInner({
   const [cmdQuery, setCmdQuery] = useState('')
   const [activityOpen, setActivityOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'general' | 'sync' | 'ai'>('general')
+  const [settingsTab, setSettingsTab] = useState<string>('general')
   const [syncFocusRef, setSyncFocusRef] = useState<string | undefined>(undefined)
   const [newPassword, setNewPassword] = useState('')
   const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
@@ -584,7 +597,7 @@ function ShellInner({
   const hasSyncModule = useMemo(() => manifests.some((m) => m.id === 'sync' && m.enabled), [manifests])
   const hasAI = useMemo(() => manifests.some((m) => m.id === 'ai' && m.enabled), [manifests])
 
-  const openSettings = useCallback((tab: 'general' | 'sync' | 'ai' = 'general', ref?: string) => {
+  const openSettings = useCallback((tab: string = 'general', ref?: string) => {
     setSettingsTab(tab)
     setSyncFocusRef(ref)
     setSettingsOpen(true)
@@ -593,7 +606,7 @@ function ShellInner({
   // Handle route navigation targeting settings (e.g. from activity feed links)
   useEffect(() => {
     if (route.module === 'settings') {
-      openSettings(route.tab === 'sync' || route.tab === 'ai' ? route.tab : 'general', route.ref)
+      openSettings(route.tab || 'general', route.ref)
       onNavigate({ module: 'workspace' })
     }
   }, [route.module, route.tab, route.ref, openSettings, onNavigate])
@@ -1629,24 +1642,41 @@ function ShellInner({
         title={`${brand.app_name} · 统一设置中心`}
         subtitle="宿主外观、安全访问口令、模块热插拔开关、多端同步与能力总线拓扑"
         onClose={() => setSettingsOpen(false)}
-        maxWidth={settingsTab === 'sync' ? 840 : 700}
+        maxWidth={settingsTab === 'sync' ? 840 : extraSettingsTabs.find((t) => t.id === settingsTab)?.maxWidth || 700}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          {(hasSyncModule || hasAI) && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Segmented<'general' | 'sync' | 'ai'>
-                value={settingsTab}
-                onChange={setSettingsTab}
-                options={[
-                  { value: 'general', label: '通用与模块' },
-                  ...(hasAI ? [{ value: 'ai' as const, label: 'AI 模型' }] : []),
-                  ...(hasSyncModule ? [{ value: 'sync' as const, label: '同步与备份' }] : []),
-                ]}
-              />
-            </div>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', overflowX: 'auto' }}>
+            <Segmented<string>
+              value={settingsTab}
+              onChange={setSettingsTab}
+              options={[
+                { value: 'general', label: '通用与模块' },
+                ...(hasAI ? [{ value: 'ai', label: 'AI 模型' }] : []),
+                { value: 'tokens', label: '接入令牌' },
+                { value: 'data', label: '模块数据' },
+                ...(hasSyncModule ? [{ value: 'sync', label: '同步与备份' }] : []),
+                ...extraSettingsTabs.map((t) => ({ value: t.id, label: t.label })),
+              ]}
+            />
+          </div>
 
-          {settingsTab === 'ai' && hasAI ? (
+          {extraSettingsTabs.some((t) => t.id === settingsTab) ? (
+            extraSettingsTabs
+              .find((t) => t.id === settingsTab)!
+              .render({
+                close: () => setSettingsOpen(false),
+                notify: (message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message }),
+              })
+          ) : settingsTab === 'data' ? (
+            <ModuleDataPane moduleTitle={(id) => manifests.find((m) => m.id === id)?.title} />
+          ) : settingsTab === 'tokens' ? (
+            <APITokensPane
+              onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
+              confirm={async (o) =>
+                (await ui.confirm({ title: o.title, description: o.description || '', confirmLabel: o.confirmLabel, tone: o.danger ? 'danger' : 'primary' })).confirmed
+              }
+            />
+          ) : settingsTab === 'ai' && hasAI ? (
             <AISettingsPane
               events={eventsClient}
               onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
@@ -1972,9 +2002,12 @@ function SummaryBlockCard({
 export function WorkbenchRoot({
   modules,
   brandOverride,
+  extraSettingsTabs,
 }: {
   modules: WorkbenchModuleUI[]
   brandOverride?: Partial<BrandPayload>
+  /** Host-specific settings pages appended to the settings center. */
+  extraSettingsTabs?: SettingsTab[]
 }) {
   const [brand, setBrand] = useState<BrandPayload | null>(null)
   const [authState, setAuthState] = useState<{
@@ -2147,6 +2180,7 @@ export function WorkbenchRoot({
           onLoggedOut={() => setAuthState((s) => ({ ...s, authenticated: false }))}
           route={route}
           onNavigate={handleNavigate}
+          extraSettingsTabs={extraSettingsTabs}
         />
       </MediaProvider>
     </HostUIProvider>

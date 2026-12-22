@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/tp-life/workbench/apitokens"
 	"github.com/tp-life/workbench/core"
+	"github.com/tp-life/workbench/features"
 	"github.com/tp-life/workbench/module"
 	"github.com/tp-life/workbench/syncer"
 )
@@ -78,9 +80,9 @@ func TestTwoBrandedAppsRunSimultaneouslyInIsolation(t *testing.T) {
 
 type secretSettingsMod struct{}
 
-func (secretSettingsMod) ID() string          { return "secretmod" }
-func (secretSettingsMod) Mount(r chi.Router)  {}
-func (secretSettingsMod) Close() error        { return nil }
+func (secretSettingsMod) ID() string         { return "secretmod" }
+func (secretSettingsMod) Mount(r chi.Router) {}
+func (secretSettingsMod) Close() error       { return nil }
 func (secretSettingsMod) Manifest() module.Manifest {
 	return module.Manifest{
 		ID:    "secretmod",
@@ -224,7 +226,11 @@ func TestAppSyncWiringOptionsAndDefaults(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &modsResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(modsResp.Modules) != 1 || modsResp.Modules[0].ID != syncer.RecordsModule || modsResp.Modules[0].Title != "自定义结构化数据" {
+	byID := map[string]syncer.ModuleMeta{}
+	for _, m := range modsResp.Modules {
+		byID[m.ID] = m
+	}
+	if len(modsResp.Modules) != 2 || byID[syncer.RecordsModule].Title != "自定义结构化数据" || !byID[syncer.PreferencesModule].DefaultEnabled {
 		t.Fatalf("unexpected modules response: %+v", modsResp.Modules)
 	}
 
@@ -283,5 +289,110 @@ func TestAppAIServiceMountedAndOptional(t *testing.T) {
 	off.BuildHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9606/api/ai/settings", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("WithoutAI still serves /api/ai/settings: %d", rec.Code)
+	}
+}
+
+// scopedMod exposes one token route, one capability-gated route and a feature switch.
+type scopedMod struct{ starts, stops int }
+
+func (*scopedMod) ID() string   { return "things" }
+func (*scopedMod) Close() error { return nil }
+func (*scopedMod) Start()       {}
+func (*scopedMod) Stop()        {}
+func (*scopedMod) Mount(r chi.Router) {
+	r.Post("/things", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.Get("/things", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	r.Post("/things/run", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+}
+func (*scopedMod) TokenScopes() []apitokens.ScopeSpec {
+	return []apitokens.ScopeSpec{{ID: "things:write", Title: "写入", ExtensionDefault: true}}
+}
+func (*scopedMod) TokenRoutes() []apitokens.ScopeRoute {
+	return []apitokens.ScopeRoute{{Method: http.MethodPost, Path: `^/api/things$`, Scope: "things:write"}}
+}
+func (*scopedMod) CapabilityRules() []features.CapRule {
+	return []features.CapRule{{Method: http.MethodPost, Pattern: "/things/run", Cap: "things.exec"}}
+}
+
+func TestAppTokensCapabilitiesAndFeatures(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "tok-test", AppName: "TokTest", DefaultAddr: "127.0.0.1:9607", DefaultDataDir: t.TempDir()},
+		WithTokenPrefix("tt_"),
+		WithFeatures(features.Feature{ID: "things", Title: "Things", DefaultEnabled: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	app.Capabilities().Register("things.exec", "执行", false, func() (features.CapStatus, string) { return features.CapUnavailable, "未安装" })
+	if err := app.Register(&scopedMod{}); err != nil {
+		t.Fatal(err)
+	}
+	h := app.BuildHandler()
+	do := func(method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:9607"+path, strings.NewReader(body))
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := do(http.MethodPost, "/api/api-tokens", `{"name":"ext","scopes":["things:write"]}`, nil)
+	var created struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	if rec.Code != 200 || !strings.HasPrefix(created.Secret, "tt_") {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	bearer := map[string]string{"Authorization": "Bearer " + created.Secret}
+	if rec := do(http.MethodPost, "/api/things", "", bearer); rec.Code != http.StatusCreated {
+		t.Fatalf("scoped route: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, "/api/things", "", bearer); rec.Code != http.StatusForbidden {
+		t.Fatalf("unscoped route with token: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/api/api-tokens", "", bearer); rec.Code != http.StatusForbidden {
+		t.Fatalf("token management via token: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/api/token/self", "", bearer); rec.Code != 200 || !strings.Contains(rec.Body.String(), "things:write") {
+		t.Fatalf("self: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodPost, "/api/things", "", map[string]string{"Authorization": "Bearer tt_revoked"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token: %d", rec.Code)
+	}
+	// Browser extension origin: preflight, token required, credentials never allowed.
+	ext := map[string]string{"Origin": "chrome-extension://abcdef"}
+	if rec := do(http.MethodOptions, "/api/things", "", ext); rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "chrome-extension://abcdef" {
+		t.Fatalf("preflight: %d %v", rec.Code, rec.Header())
+	}
+	if rec := do(http.MethodPost, "/api/things", "", ext); rec.Code != http.StatusForbidden {
+		t.Fatalf("extension without token: %d", rec.Code)
+	}
+	ext["Authorization"] = bearer["Authorization"]
+	if rec := do(http.MethodPost, "/api/things", "", ext); rec.Code != http.StatusCreated || rec.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("extension with token: %d %v", rec.Code, rec.Header())
+	}
+	// Capability gate from the module's rules.
+	if rec := do(http.MethodPost, "/api/things/run", "", nil); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "capability_unavailable") {
+		t.Fatalf("capability gate: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, "/api/capabilities", "", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "things.exec") {
+		t.Fatalf("capabilities: %d %s", rec.Code, rec.Body)
+	}
+	// Feature switch gates the module; the legacy toggle route is an alias.
+	if rec := do(http.MethodPut, "/api/modules/things/toggle", `{"enabled":false}`, nil); rec.Code != 200 {
+		t.Fatalf("toggle: %d %s", rec.Code, rec.Body)
+	}
+	if app.Features().Enabled("things") {
+		t.Fatal("toggle alias did not reach the feature registry")
+	}
+	if rec := do(http.MethodGet, "/api/things", "", nil); rec.Code != http.StatusConflict {
+		t.Fatalf("disabled module: %d", rec.Code)
+	}
+	if rec := do(http.MethodPut, "/api/features/things", `{"enabled":true}`, nil); rec.Code != 200 {
+		t.Fatalf("features put: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/api/things", "", nil); rec.Code != 200 {
+		t.Fatalf("re-enabled module: %d", rec.Code)
 	}
 }
