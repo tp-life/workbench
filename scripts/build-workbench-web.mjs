@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import crypto from 'node:crypto'
 import zlib from 'node:zlib'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -166,7 +167,8 @@ function walkSourceFiles(dir, out = []) {
 
 function extractTailwindCandidates(files) {
   const set = new Set()
-  const tokenRe = /[A-Za-z0-9_:/\-[\].%!]+/g
+  // Arbitrary values keep their bracketed body whole (calc(), env(), var() with commas and +).
+  const tokenRe = /[A-Za-z0-9_:/\-.%!]*\[[^\]\s"'`]+\][A-Za-z0-9_:/\-.%!]*|[A-Za-z0-9_:/\-[\].%!]+/g
   for (const fp of files) {
     const src = fs.readFileSync(fp, 'utf8')
     let m
@@ -324,8 +326,9 @@ try {
     fs.rmSync(t.outDir, { recursive: true, force: true })
     fs.mkdirSync(assetsDir, { recursive: true })
 
-    await esbuild.build({
+    const result = await esbuild.build({
       absWorkingDir: repoRoot,
+      metafile: true,
       entryPoints: { app: t.entry },
       bundle: true,
       splitting: true,
@@ -337,12 +340,20 @@ try {
       nodePaths: nodePathsList,
       plugins: [virtualStylesShimPlugin],
       outdir: assetsDir,
-      entryNames: '[name]',
+      // Hashed names: /assets/* is served immutable, so an upgrade must never reuse a URL.
+      entryNames: '[name]-[hash]',
       chunkNames: 'chunk-[name]-[hash]',
       logLevel: 'warning',
     })
 
-    await compileStylesForTarget(t.scanDirs, path.join(assetsDir, 'app.css'))
+    const entryJS = Object.entries(result.metafile.outputs).find(([, o]) => o.entryPoint)?.[0]
+    if (!entryJS) throw new Error(`${t.name}: esbuild produced no entry output`)
+    const appJS = path.basename(entryJS)
+    const cssTmp = path.join(assetsDir, 'app.css')
+    await compileStylesForTarget(t.scanDirs, cssTmp)
+    const cssHash = crypto.createHash('sha256').update(fs.readFileSync(cssTmp)).digest('hex').slice(0, 8).toUpperCase()
+    const appCSS = `app-${cssHash}.css`
+    fs.renameSync(cssTmp, path.join(assetsDir, appCSS))
 
     const html = `<!doctype html>
 <html lang="zh-CN">
@@ -350,11 +361,11 @@ try {
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${t.title}</title>
-    <link rel="stylesheet" href="/assets/app.css" />
+    <link rel="stylesheet" href="/assets/${appCSS}" />
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/assets/app.js"></script>
+    <script type="module" src="/assets/${appJS}"></script>
   </body>
 </html>
 `

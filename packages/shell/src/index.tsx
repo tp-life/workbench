@@ -36,6 +36,41 @@ export {
   type ThemePreference,
 } from './theme'
 export { isPageHidden, setDesktopHidden, subscribePageVisibility, usePageVisible } from './visibility'
+// Runtime extensions: the frontend plugin / external connector runtime and its host seam.
+export {
+  configurePluginHost,
+  hostKey,
+  type PluginHostServices,
+  type PluginBrokerPort,
+  type PluginPageLayoutProps,
+  type PluginNavItem,
+  type ShellApi as PluginShellApi,
+  type CommandItem as PluginCommandItem,
+  type ConfirmState as PluginConfirmState,
+  type UiLink as PluginUiLink,
+} from './plugins/host'
+export { kernelBrokerPort } from './plugins/brokerPort'
+export { PluginPages, PluginRuntimeBridge, RightDockHost, setRightDockMode } from './plugins/PluginHost'
+export { PluginWidget } from './plugins/PluginWidget'
+export { PluginMount } from './plugins/PluginMount'
+export { ExtensionsPane, ExtensionHomeWidget, isExtensionBlock } from './plugins/kernelBridge'
+export {
+  usePlugins,
+  refreshPlugins,
+  refreshConnectors,
+  getPluginsState,
+  subscribePlugins,
+  pagePlugins,
+  extKey,
+  isConnector,
+  type MountFn,
+  type PluginRuntime,
+  type PluginsState,
+} from './plugins/store'
+export { ensurePluginActivated, restartPlugin, currentTheme, assetURL, openConnectorsEvent } from './plugins/runtime'
+export { pluginIcon } from './plugins/icons'
+export type { PluginInfo, DynamicConnectorInfo, MountProps } from './plugins/types'
+
 export { isMac, modKey } from './platform'
 
 export interface CreateWorkbenchOptions {

@@ -460,6 +460,7 @@ func (s *Server) handleHostInfo(w http.ResponseWriter, _ *http.Request) {
 		"tz":               time.Local.String(),
 		"tz_abbr":          zone,
 		"tz_offset_minute": offset / 60,
+		"extensions":       s.Extensions != nil,
 	})
 }
 
