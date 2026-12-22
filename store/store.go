@@ -309,50 +309,6 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     PRIMARY KEY (module, remote_device_id)
 );
 
-CREATE TABLE IF NOT EXISTS plugins (
-    id                  TEXT PRIMARY KEY,
-    name                TEXT NOT NULL,
-    version             TEXT NOT NULL,
-    description         TEXT NOT NULL DEFAULT '',
-    author              TEXT NOT NULL DEFAULT '',
-    source              TEXT NOT NULL DEFAULT 'local',
-    repo                TEXT NOT NULL DEFAULT '',
-    ref                 TEXT NOT NULL DEFAULT '',
-    dev_path            TEXT NOT NULL DEFAULT '',
-    enabled             INTEGER NOT NULL DEFAULT 1,
-    manifest_json       TEXT NOT NULL,
-    granted_perms       TEXT NOT NULL DEFAULT '[]',
-    granted_caps        TEXT NOT NULL DEFAULT '[]',
-    granted_hosts       TEXT NOT NULL DEFAULT '[]',
-    allow_local_network INTEGER NOT NULL DEFAULT 0,
-    installed_at        DATETIME NOT NULL,
-    updated_at          DATETIME NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_kv (
-    plugin_id   TEXT NOT NULL,
-    key         TEXT NOT NULL,
-    value_json  TEXT NOT NULL DEFAULT '',
-    sealed      TEXT NOT NULL DEFAULT '',
-    secret      INTEGER NOT NULL DEFAULT 0,
-    local_only  INTEGER NOT NULL DEFAULT 0,
-    updated_at  DATETIME NOT NULL,
-    PRIMARY KEY (plugin_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS dynamic_connectors (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    base_url      TEXT NOT NULL,
-    sync_mode     TEXT NOT NULL DEFAULT 'per_device',
-    enabled       INTEGER NOT NULL DEFAULT 1,
-    manifest_json TEXT NOT NULL DEFAULT '{}',
-    granted_perms TEXT NOT NULL DEFAULT '[]',
-    granted_caps  TEXT NOT NULL DEFAULT '[]',
-    sealed_auth   TEXT NOT NULL DEFAULT '',
-    updated_at    DATETIME NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS module_records (
     module_id     TEXT NOT NULL,
     collection    TEXT NOT NULL,

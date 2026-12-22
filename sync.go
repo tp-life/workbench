@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"github.com/tp-life/workbench/ai"
 	"github.com/tp-life/workbench/core"
+	"github.com/tp-life/workbench/extensions/connectors"
+	"github.com/tp-life/workbench/extensions/plugins"
 	"sort"
 
 	"github.com/tp-life/workbench/events"
@@ -15,6 +17,9 @@ import (
 // first GetSyncSettings persists the default module selection, so it must see all adapters.
 func (a *App) newSyncEngine() *syncer.Engine {
 	adapters := append([]syncer.Adapter{syncer.NewRecordsAdapter(a.store), a.Preferences()}, a.syncAdapters...)
+	if a.ext != nil {
+		adapters = append(adapters, a.ext.SyncAdapters()...)
+	}
 	meta := map[string]syncer.ModuleMeta{}
 	for i, ad := range adapters {
 		m := syncer.ModuleMeta{ID: ad.Module(), Title: ad.Module(), Order: i}
@@ -121,6 +126,15 @@ func (a *App) publishSyncNotice(n syncer.Notice) {
 		if n.Module == syncer.RecordsModule {
 			a.bus.Publish(events.Event{Type: events.TypeModuleDataChanged, Source: "sync",
 				Payload: map[string]string{"source": "sync"}})
+		}
+		switch n.Module {
+		case plugins.SyncModule:
+			// Plugin rows and KV may both have changed: the extension center reloads and running
+			// plugins see ctx.storage.onChange({source: 'sync'}).
+			a.bus.Publish(events.Event{Type: events.TypePluginsChanged, Source: "sync", Payload: events.PluginChange{Source: "sync"}})
+			a.bus.Publish(events.Event{Type: events.TypePluginsKVChanged, Source: "sync", Payload: events.PluginChange{Source: "sync"}})
+		case connectors.SyncModule:
+			a.bus.Publish(events.Event{Type: events.TypeConnectorsChanged, Source: "sync", Payload: events.PluginChange{Source: "sync"}})
 		}
 		if n.Module == syncer.PreferencesModule {
 			// Settings panes (AI, module settings) and the home layout reload on this.

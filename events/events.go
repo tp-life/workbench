@@ -22,6 +22,10 @@ const (
 	TypePluginsChanged    = "plugins.changed"
 	TypePluginsKVChanged  = "plugins.kv_changed"
 	TypeModuleDataChanged = "module_data.changed"
+	TypePluginNotify      = "plugin.notify"
+	TypePluginActivity    = "plugin.activity"
+	TypeConnectorsChanged = "connectors.changed"
+	TypeConnectorStatus   = "connector.status"
 	TypeFeaturesChanged   = "features.changed"
 	TypeSyncStatus        = "sync.status"
 	TypeSyncConflict      = "sync.conflict"
@@ -340,4 +344,24 @@ func (b *Bus) Close() {
 	}
 	b.mu.Unlock()
 	b.wg.Wait()
+}
+
+// PluginChange is the payload of plugins.changed / plugins.kv_changed / module_data.changed /
+// connectors.changed. An empty ID means "every item may have changed" (e.g. after a sync pull).
+type PluginChange struct {
+	ID          string   `json:"id,omitempty"`
+	Keys        []string `json:"keys,omitempty"`
+	Source      string   `json:"source,omitempty"` // local | sync
+	Origin      string   `json:"origin,omitempty"` // browser tab that made the change
+	ReloadNonce int64    `json:"reload_nonce,omitempty"`
+	// Popup asks the browser to raise a toast (plugin.notify).
+	Popup bool `json:"popup,omitempty"`
+}
+
+// ConnectorStatus is published (connector.status) when a connector's health state changes.
+type ConnectorStatus struct {
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	Prev    string `json:"prev,omitempty"`
+	Message string `json:"message,omitempty"`
 }

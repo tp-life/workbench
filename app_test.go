@@ -230,7 +230,7 @@ func TestAppSyncWiringOptionsAndDefaults(t *testing.T) {
 	for _, m := range modsResp.Modules {
 		byID[m.ID] = m
 	}
-	if len(modsResp.Modules) != 2 || byID[syncer.RecordsModule].Title != "自定义结构化数据" || !byID[syncer.PreferencesModule].DefaultEnabled {
+	if len(modsResp.Modules) != 4 || byID["plugins"].Title != "前端插件" || byID["connectors"].DefaultEnabled || byID[syncer.RecordsModule].Title != "自定义结构化数据" || !byID[syncer.PreferencesModule].DefaultEnabled {
 		t.Fatalf("unexpected modules response: %+v", modsResp.Modules)
 	}
 
@@ -394,5 +394,49 @@ func TestAppTokensCapabilitiesAndFeatures(t *testing.T) {
 	}
 	if rec := do(http.MethodGet, "/api/things", "", nil); rec.Code != 200 {
 		t.Fatalf("re-enabled module: %d", rec.Code)
+	}
+}
+
+func TestAppExtensionsMountedAndOptional(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "ext-test", AppName: "ExtTest", DefaultAddr: "127.0.0.1:9607", DefaultDataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer app.Close()
+	if app.Extensions() == nil {
+		t.Fatal("App.Extensions() is nil by default")
+	}
+	h := app.BuildHandler()
+	for _, p := range []string{"/api/plugins", "/api/connectors/dynamic", "/sdk/dashbord-embed-sdk.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9607"+p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	off, err := New(BrandConfig{AppID: "ext-off", AppName: "ExtOff", DefaultAddr: "127.0.0.1:9608", DefaultDataDir: t.TempDir()}, WithoutExtensions())
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer off.Close()
+	if off.Extensions() != nil {
+		t.Fatal("WithoutExtensions still built the host")
+	}
+	oh := off.BuildHandler()
+	rec := httptest.NewRecorder()
+	oh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9608/api/plugins", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("WithoutExtensions still serves /api/plugins: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	oh.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9608/sdk/dashbord-embed-sdk.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed SDK without extensions: %d", rec.Code)
+	}
+	var n int
+	_ = off.Store().DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('plugins','plugin_kv','dynamic_connectors')`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("WithoutExtensions created %d extension tables", n)
 	}
 }

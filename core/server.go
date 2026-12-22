@@ -26,6 +26,7 @@ import (
 	"github.com/tp-life/workbench/datadir"
 	"github.com/tp-life/workbench/events"
 	"github.com/tp-life/workbench/extensions"
+	"github.com/tp-life/workbench/extensions/connectors"
 	"github.com/tp-life/workbench/features"
 	"github.com/tp-life/workbench/httpx"
 	"github.com/tp-life/workbench/module"
@@ -89,17 +90,12 @@ type Server struct {
 }
 
 func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, ws *workspace.Engine, mods ...module.Module) *Server {
-	ext := extensions.New(st, brk, bus, brand.DataDir)
-	ext.AllowPrivateNet = func() bool {
-		return brand.Profile != "server" || brand.AllowExec
-	}
 	s := &Server{
 		Brand:        brand,
 		Store:        st,
 		Bus:          bus,
 		Broker:       brk,
 		Blobs:        moduledata.New(st, brand.DataDir),
-		Extensions:   ext,
 		Workspace:    ws,
 		Modules:      mods,
 		sessions:     make(map[string]time.Time),
@@ -154,9 +150,12 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/auth/status", s.handleAuthStatus)
 	r.Post("/api/auth/login", s.handleAuthLogin)
 	r.Post("/api/auth/logout", s.handleAuthLogout)
-	r.Get(embedSDKPath, serveEmbedSDK)
-	r.Head(embedSDKPath, serveEmbedSDK)
-	r.Options(embedSDKPath, serveEmbedSDK)
+	if s.Extensions == nil {
+		// The connector host serves the embed SDK itself (MountRoot).
+		r.Get(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
+		r.Head(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
+		r.Options(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
+	}
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(s.authMiddleware)
@@ -228,6 +227,7 @@ func (s *Server) Router() http.Handler {
 
 	if s.Extensions != nil {
 		s.Extensions.MountRoot(r, s.authMiddleware)
+		s.Extensions.SetAPIHandler(r)
 	}
 	for _, m := range s.Modules {
 		if rm, ok := m.(module.RootMounter); ok {
@@ -851,5 +851,8 @@ func (s *Server) handleDeleteRecord(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Close() {
 	for _, m := range s.Modules {
 		_ = m.Close()
+	}
+	if s.Extensions != nil {
+		_ = s.Extensions.Close()
 	}
 }

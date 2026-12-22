@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,10 @@ type Engine struct {
 	modules       []module.Module
 	extraBlocks   []module.HomeBlockSpec
 	moduleEnabled func(id string) bool
+	// DynamicBlocks returns home block IDs that exist at runtime only (enabled frontend plugin
+	// widgets "plugin:<id>:<widget>", external connector widgets "connector:<id>:<widget>"); they
+	// are always visible, appended after the registered blocks in the default order.
+	DynamicBlocks func() []string
 	mu            sync.RWMutex
 }
 
@@ -81,9 +86,9 @@ func (e *Engine) isEnabled(featureID string) bool {
 }
 
 type collectedBlock struct {
-	spec     module.HomeBlockSpec
-	ownerID  string
-	visible  bool
+	spec    module.HomeBlockSpec
+	ownerID string
+	visible bool
 }
 
 func (e *Engine) collectCatalog() []collectedBlock {
@@ -165,6 +170,25 @@ func (e *Engine) collectCatalog() []collectedBlock {
 	sort.SliceStable(all, func(i, j int) bool {
 		return all[i].spec.Priority < all[j].spec.Priority
 	})
+	if e.DynamicBlocks != nil {
+		for _, id := range e.DynamicBlocks() {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			owner := "extensions"
+			if rest, ok := strings.CutPrefix(id, PluginBlockPrefix); ok {
+				owner, _, _ = strings.Cut(rest, ":")
+			} else if rest, ok := strings.CutPrefix(id, ConnectorBlockPrefix); ok {
+				owner, _, _ = strings.Cut(rest, ":")
+			}
+			all = append(all, collectedBlock{
+				spec:    module.HomeBlockSpec{ID: id, Title: id, Priority: 800, DefaultSpan: 6},
+				ownerID: owner,
+				visible: true,
+			})
+		}
+	}
 	return all
 }
 

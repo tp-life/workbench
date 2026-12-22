@@ -40,6 +40,7 @@ type options struct {
 	syncSetup     func(*syncer.Engine)
 	activitySetup func(*activity.Hub)
 	noAI          bool
+	noExtensions  bool
 	tokenPrefix   string
 	featureCat    []features.Feature
 	capRules      []features.CapRule
@@ -107,6 +108,13 @@ func WithoutAI() Option {
 	return func(o *options) { o.noAI = true }
 }
 
+// WithoutExtensions disables the runtime extension host (frontend plugins and dynamic external
+// connectors: no /api/plugins, /api/connectors/dynamic, plugin-host routes, no "plugins" /
+// "connectors" sync modules; App.Extensions() returns nil).
+func WithoutExtensions() Option {
+	return func(o *options) { o.noExtensions = true }
+}
+
 // WithActivitySetup customizes the activity hub before it starts (Persist policy, Decorate hook,
 // OnChange callback).
 func WithActivitySetup(fn func(*activity.Hub)) Option {
@@ -126,6 +134,7 @@ type App struct {
 	bus          *events.Bus
 	activity     *activity.Hub
 	ai           *ai.Service
+	ext          *extensions.Host
 	tokens       *apitokens.Service
 	caps         *features.Capabilities
 	features     *features.Registry
@@ -238,6 +247,19 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 			return !resolved.IsServer() || resolved.AllowExec
 		},
 	)
+	if !o.noExtensions {
+		ext := extensions.New(st, app.broker, bus, resolved.DataDir)
+		if err := ext.Migrate(); err != nil {
+			_ = app.Close()
+			return nil, err
+		}
+		ext.Plugins.HostVersion = resolved.Version
+		if app.ai != nil {
+			ext.Plugins.AI = app.ai
+		}
+		ext.Connectors.PrivateNetAllowed = func() bool { return !resolved.IsServer() || resolved.AllowExec }
+		app.ext = ext
+	}
 	return app, nil
 }
 
@@ -262,9 +284,13 @@ func (a *App) Capabilities() *features.Capabilities { return a.caps }
 // Features returns the per-device module switch registry (nil without WithFeatures).
 func (a *App) Features() *features.Registry { return a.features }
 
-func (a *App) Broker() *broker.Broker       { return a.broker }
-func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
-func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }
+func (a *App) Broker() *broker.Broker     { return a.broker }
+func (a *App) Blobs() *moduledata.Service { a.BuildHandler(); return a.server.Blobs }
+
+// Extensions returns the runtime extension host (nil with WithoutExtensions). Configure its
+// Plugins / Connectors modules (proxy resolver, local runner, service probes, …) and add host
+// routes before Run.
+func (a *App) Extensions() *extensions.Host { return a.ext }
 func (a *App) SyncAdapters() []syncer.Adapter {
 	return append([]syncer.Adapter(nil), a.syncAdapters...)
 }
@@ -311,6 +337,9 @@ func (a *App) BuildHandler() http.Handler {
 		if len(a.opts.extraBlocks) > 0 {
 			ws.SetExtraBlocks(a.opts.extraBlocks...)
 		}
+		if a.ext != nil {
+			ws.DynamicBlocks = a.ext.VisibleWidgets
+		}
 		mods := a.mods
 		if !a.opts.noSync {
 			a.sync = a.newSyncEngine()
@@ -339,6 +368,7 @@ func (a *App) BuildHandler() http.Handler {
 		srv.Tokens = a.tokens
 		srv.Capabilities = a.caps
 		srv.Features = a.features
+		srv.Extensions = a.ext
 		rules := append([]features.CapRule(nil), a.opts.capRules...)
 		for _, m := range a.mods {
 			if sp, ok := m.(apitokens.ScopeProvider); ok {
@@ -371,6 +401,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	a.activity.Start()
+	if a.ext != nil {
+		a.ext.Start()
+	}
 	if a.sync != nil {
 		a.sync.Start()
 	}
