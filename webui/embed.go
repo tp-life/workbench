@@ -65,6 +65,9 @@ func setCacheHeaders(w http.ResponseWriter, p string) {
 	case p == "index.html" || p == "sw.js" || p == "manifest.webmanifest":
 		w.Header().Set("Cache-Control", "no-cache")
 	}
+	if strings.HasSuffix(p, ".webmanifest") {
+		w.Header().Set("Content-Type", "application/manifest+json")
+	}
 }
 
 func serveGzipped(w http.ResponseWriter, r *http.Request, name string, gz []byte) {
@@ -90,10 +93,16 @@ func serveGzipped(w http.ResponseWriter, r *http.Request, name string, gz []byte
 
 func acceptsGzip(r *http.Request) bool {
 	for _, part := range strings.Split(strings.Join(r.Header.Values("Accept-Encoding"), ","), ",") {
-		name, _, _ := strings.Cut(part, ";")
-		if strings.EqualFold(strings.TrimSpace(name), "gzip") {
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		key, val, ok := strings.Cut(strings.TrimSpace(params), "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
 			return true
 		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		return err != nil || q > 0
 	}
 	return false
 }
