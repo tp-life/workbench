@@ -4,6 +4,7 @@ import { hostKey } from './host'
 import { useOptionalHostNotify, type ShellHostUIApi, hostUI, type ConfirmState, type NotifyOptions } from './hostUI'
 import { locationEvent, readHash } from './routing'
 import { openPanelEvent, type OpenPanelRequest } from './live'
+import { moduleSettingsTab, useSettingsChanged } from './settingsBus'
 
 /*
  * The shell chrome a module page talks to (contract v2): toasts and confirms, the settings center
@@ -120,4 +121,19 @@ export function useShellChrome(): ShellChromeApi {
 /** The layout part of the chrome (phone / compact / collapsed sidebar). */
 export function useShellLayout(): Pick<ShellChromeApi, 'mobileLayout' | 'compactLayout' | 'sidebarCollapsed' | 'toggleSidebar' | 'closeSidebar'> {
   return useShellChrome()
+}
+
+/**
+ * For modules whose 「设置」 nav item opens the settings center: when the module lands on its
+ * `settings` tab (nav click, deep link, command palette) open 设置 › <module> and go back to
+ * `fallback`. `onSaved` runs when that pane saves, so the module can reload.
+ */
+export function useModuleSettingsTab<T extends string>(moduleId: string, tab: T, setTab: (t: T) => void, fallback: T, onSaved?: () => void) {
+  const { openPanelSettings } = useShellChrome()
+  useEffect(() => {
+    if (tab !== 'settings') return
+    openPanelSettings(moduleSettingsTab(moduleId))
+    setTab(fallback)
+  }, [tab, moduleId, fallback, setTab, openPanelSettings])
+  useSettingsChanged(moduleSettingsTab(moduleId), () => onSaved?.())
 }

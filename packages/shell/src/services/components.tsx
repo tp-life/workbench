@@ -34,6 +34,8 @@ export interface ShellComponents {
   ModuleFooterSettings?: ComponentType<any>
   SlotActionBar?: ComponentType<any>
   SlotCardHost?: ComponentType<any>
+  /** Native file / folder picker next to a path input (desktop hosts only). */
+  PathPickButton?: ComponentType<any>
 }
 
 let comps: ShellComponents = {}
@@ -101,5 +103,19 @@ export function ShellSlotActionBar(props: any) {
 /** Plugin cards of a slot (renders nothing without a shell slot host). */
 export function ShellSlotCardHost(props: any) {
   const C = comps.SlotCardHost
+  return C ? <C {...props} /> : null
+}
+
+export interface PathPickButtonProps {
+  directory?: boolean
+  current?: string
+  title?: string
+  onPick: (path: string) => void
+  className?: string
+}
+
+/** A native file / folder picker button; renders nothing unless the host provides one (desktop). */
+export function PathPickButton(props: PathPickButtonProps) {
+  const C = comps.PathPickButton
   return C ? <C {...props} /> : null
 }

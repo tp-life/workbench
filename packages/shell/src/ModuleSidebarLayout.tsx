@@ -6,7 +6,12 @@ export interface SidebarNavItem<T extends string = string> {
   label: string
   icon?: LucideIcon
   badge?: string | number
+  /** Show the badge in an alert colour when > 0. */
   alert?: boolean
+  pulse?: boolean
+  dot?: boolean
+  /** Optional group heading; shown above the first item of each section. */
+  section?: string
 }
 
 export function SidebarNav<T extends string = string>({

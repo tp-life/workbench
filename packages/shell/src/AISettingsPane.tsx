@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Headphones, Loader2, Sparkles, Square, Trash2 } from 'lucide-react'
 import type { LiveEventClient } from '@workbench/sdk'
 import { Field, Switch } from '@workbench/ui'
+import { shellApi } from './services/host'
 
 
 export type AIProvider = 'anthropic' | 'openai'
@@ -102,21 +103,9 @@ export interface AIMessage {
   content: string
 }
 
-async function aiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...init })
-  const text = await res.text()
-  let data: any = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    // non-JSON body
-  }
-  if (!res.ok) {
-    const err = new Error((data && data.error) || text || `HTTP ${res.status}`) as Error & { status?: number }
-    err.status = res.status
-    throw err
-  }
-  return data as T
+// The distribution's HTTP client (flagship: its api() with session handling).
+function aiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  return shellApi<T>(path, init)
 }
 
 /** Client for the kernel /api/ai/* routes (settings, connection test). */

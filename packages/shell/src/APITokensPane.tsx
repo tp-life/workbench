@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Check, Copy, KeyRound, Loader2, Plus, Trash2 } from 'lucide-react'
 import { Field, Notice } from '@workbench/ui'
+import { shellApi } from './services/host'
 
 /** A stored scoped API token (the plaintext is shown only once, at creation). */
 export interface APIToken {
@@ -20,17 +21,8 @@ export interface APITokenScope {
   extension_default?: boolean
 }
 
-async function tokenFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...init })
-  const text = await res.text()
-  let data: any = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    // non-JSON body
-  }
-  if (!res.ok) throw new Error((data && data.error) || text || `HTTP ${res.status}`)
-  return data as T
+function tokenFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  return shellApi<T>(path, init)
 }
 
 /** Client for the kernel /api/api-tokens routes. */
@@ -40,6 +32,8 @@ export const tokenApi = {
   create: (name: string, scopes: string[]) =>
     tokenFetch<{ token: APIToken; secret: string }>('/api/api-tokens', { method: 'POST', body: JSON.stringify({ name, scopes }) }),
   revoke: (id: string) => tokenFetch<{ ok: boolean }>(`/api/api-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** Same as revoke (the flagship's name). */
+  remove: (id: string) => tokenFetch<{ ok: boolean }>(`/api/api-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }
 
 export interface APITokensPaneProps {

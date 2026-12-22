@@ -236,15 +236,17 @@ export {
 } from './services/media/audio'
 export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoPlatform, type VideoPlayerApi, type VideoSlotRegistration, type VideoTrack } from './services/media/video'
 export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
-export { ShellChromeProvider, openPaletteEvent, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
+export { ShellChromeProvider, openPaletteEvent, useModuleSettingsTab, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
 export {
   ModuleFooterSettings,
+  PathPickButton,
   ShellLayout,
   ShellSidebarNav,
   ShellSlotActionBar,
   ShellSlotCardHost,
   configureShellComponents,
   type ModuleFooterSettingsProps,
+  type PathPickButtonProps,
   type ShellComponents,
   type ShellLayoutProps,
 } from './services/components'
