@@ -45,7 +45,7 @@ import type {
   WorkbenchModuleUI,
   WorkbenchPageProps,
 } from '@workbench/sdk'
-import { HostUIProvider, useHostUI } from './hostUI'
+import { HostUIProvider, useHostUI } from './services/hostUI'
 import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'

@@ -9,7 +9,29 @@ export { WorkbenchRoot, type SettingsTab } from './ShellApp'
 export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
 export { ModuleDataPane, type ModuleCollectionStat } from './ModuleDataPane'
 export { MediaProvider, useMedia } from './media'
-export { HostUIProvider, useHostUI } from './hostUI'
+export {
+  ConfirmModal,
+  HostUIProvider,
+  configureHostUI,
+  hostConfirm,
+  hostOpenPluginDrawer,
+  hostOpenReactDrawer,
+  hostToast,
+  hostUI,
+  useHostNotify,
+  useHostUI,
+  type ConfirmOption,
+  type ConfirmState,
+  type HostConfirmOptions,
+  type HostConfirmResult,
+  type HostDrawerOptions,
+  type HostDrawerState,
+  type HostToastOptions,
+  type HostUIConfig,
+  type NotifyOptions,
+  type SceneWarning,
+  type ShellHostUIApi,
+} from './services/hostUI'
 export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, type SlotEntry } from './broker'
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
 export { SlotActionBar, SlotCardHost } from './SlotHost'
