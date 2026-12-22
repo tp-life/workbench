@@ -17,6 +17,8 @@ export interface ShellHostConfig {
   keyPrefix?: string
   /** HTTP client for /api calls (default: fetch with JSON handling). */
   api?: ApiFetch
+  /** Whether the page runs in the distribution's desktop shell (default: a Tauri webview). */
+  isDesktop?: () => boolean
 }
 
 let cfg: ShellHostConfig = {}
@@ -46,6 +48,7 @@ async function defaultApi<T>(path: string, init?: ApiInit): Promise<T> {
     } catch {
       data = text
     }
+    if (res.status === 401) window.dispatchEvent(new Event(authLostEvent()))
     if (!res.ok) throw new ApiError((data && typeof data === 'object' && data.error) || `HTTP ${res.status}`, res.status, data)
     return data as T
   } finally {
@@ -67,4 +70,22 @@ export function hasShellApi(): boolean {
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${window.location.host}${path}`
+}
+
+/** Window event the HTTP client fires when the session is gone (401). */
+export function authLostEvent(): string {
+  return hostKey(':auth-lost')
+}
+
+/** True inside the distribution's desktop shell (native dialogs, system notifications). */
+export function isDesktop(): boolean {
+  if (cfg.isDesktop) return cfg.isDesktop()
+  if (typeof window === 'undefined') return false
+  const t = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__
+  return !!t && typeof t.invoke === 'function'
+}
+
+/** Whether the page shows its own browser notifications (the desktop shell sends system ones). */
+export function pageNotificationsEnabled(): boolean {
+  return !isDesktop()
 }

@@ -18,7 +18,7 @@ import { ToastStack, type ToastItem } from './overlays/ToastStack'
  * code outside React use hostConfirm / hostToast / hostOpenReactDrawer / hostOpenPluginDrawer.
  */
 
-export { ConfirmModal, type ConfirmOption, type ConfirmState, type SceneWarning } from './overlays/ConfirmModal'
+export { ConfirmModal, listSceneWarnings, type ConfirmOption, type ConfirmState, type SceneWarning } from './overlays/ConfirmModal'
 export type { HostDrawerState } from './overlays/HostDrawer'
 
 /** Toast options of the shell's notify(). */

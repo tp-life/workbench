@@ -19,6 +19,7 @@ export {
   hostOpenReactDrawer,
   hostToast,
   hostUI,
+  listSceneWarnings,
   useHostNotify,
   useHostUI,
   type ConfirmOption,
@@ -141,7 +142,7 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
 }
 
 // ---------------------------------------------------------------- shell services (kernel v0.4)
-export { configureShellHost, shellApi, wsUrl, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
+export { authLostEvent, configureShellHost, isDesktop, pageNotificationsEnabled, shellApi, wsUrl, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
 export {
   canonicalModule,
   configureRouting,
@@ -238,6 +239,9 @@ export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoP
 export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
 export { ShellChromeProvider, openPaletteEvent, useModuleSettingsTab, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
 export {
+  CodeEditor,
+  Markdown,
+  ModuleDisabled,
   ModuleFooterSettings,
   PathPickButton,
   ShellLayout,
@@ -245,6 +249,10 @@ export {
   ShellSlotActionBar,
   ShellSlotCardHost,
   configureShellComponents,
+  type CodeEditorProps,
+  type CodeLineMark,
+  type MarkdownProps,
+  type ModuleDisabledProps,
   type ModuleFooterSettingsProps,
   type PathPickButtonProps,
   type ShellComponents,

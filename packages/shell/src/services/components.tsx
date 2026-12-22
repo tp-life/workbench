@@ -36,6 +36,12 @@ export interface ShellComponents {
   SlotCardHost?: ComponentType<any>
   /** Native file / folder picker next to a path input (desktop hosts only). */
   PathPickButton?: ComponentType<any>
+  /** Page of a module whose feature is turned off (offers to turn it on). */
+  ModuleDisabled?: ComponentType<any>
+  /** Read-only Markdown (AI answers, cards, READMEs). */
+  Markdown?: ComponentType<any>
+  /** Code editor with highlighting, line marks and selections. */
+  CodeEditor?: ComponentType<any>
 }
 
 let comps: ShellComponents = {}
@@ -118,4 +124,81 @@ export interface PathPickButtonProps {
 export function PathPickButton(props: PathPickButtonProps) {
   const C = comps.PathPickButton
   return C ? <C {...props} /> : null
+}
+
+export interface ModuleDisabledProps {
+  moduleId: string
+  /** Keeps the sidebar of a module whose other pages still work (merged modules). */
+  nav?: ReactNode
+}
+
+/** Shown instead of a page whose feature is off (the host's page offers to turn it back on). */
+export function ModuleDisabled(props: ModuleDisabledProps) {
+  const C = comps.ModuleDisabled
+  if (C) return <C {...props} />
+  return (
+    <ShellLayout nav={props.nav}>
+      <div className="flex h-full items-center justify-center p-8 text-[13px] text-muted">该功能已停用，可在设置中心的「功能模块」里重新启用。</div>
+    </ShellLayout>
+  )
+}
+
+export interface MarkdownProps {
+  text: string
+  /** Panel and card size instead of the note size. */
+  compact?: boolean
+  className?: string
+  onRelativeLink?: (href: string) => void
+}
+
+/** Read-only Markdown; without a host renderer the text shows as it is. */
+export function Markdown(props: MarkdownProps) {
+  const C = comps.Markdown
+  if (C) return <C {...props} />
+  const { text, compact = true, className = '' } = props
+  return <div className={`note-prose min-w-0 whitespace-pre-wrap ${compact ? 'is-compact' : ''} ${className}`}>{text}</div>
+}
+
+export interface CodeLineMark {
+  line: number
+  kind?: string
+  note?: string
+}
+
+export interface CodeEditorProps {
+  value: string
+  onChange?: (val: string) => void
+  readOnly?: boolean
+  /** highlight.js language; '' is plain text. */
+  language?: string
+  /** Identifier kinds from the code analysis, for exact colours. */
+  tokenKinds?: Record<string, any> | null
+  errorLines?: number[]
+  activeLine?: number | null
+  /** Highlighted line range (read-only view). */
+  activeRange?: { from: number; to: number } | null
+  /** Read-only view: the user selected text spanning these lines. */
+  onSelectLines?: (from: number, to: number) => void
+  lineMarks?: CodeLineMark[]
+  onLineClick?: (line: number, lineText: string) => void
+  onSymbolClick?: (symbol: string, line: number) => void
+  onRunShortcut?: () => void
+  minHeight?: number
+  className?: string
+}
+
+/** Code editor (the host's: highlighting, marks, symbol clicks); a plain textarea by default. */
+export function CodeEditor(props: CodeEditorProps) {
+  const C = comps.CodeEditor
+  if (C) return <C {...props} />
+  return (
+    <textarea
+      value={props.value ?? ''}
+      onChange={(e) => props.onChange?.(e.target.value)}
+      readOnly={props.readOnly}
+      spellCheck={false}
+      className={`w-full rounded-md border border-hairline bg-surface p-3 font-mono text-[12.5px] ${props.className || ''}`}
+      style={{ minHeight: props.minHeight ?? 320 }}
+    />
+  )
 }

@@ -27,6 +27,11 @@ export function setSceneWarningsSource(fn: ((scene: string) => Promise<SceneWarn
   loadSceneWarnings = fn
 }
 
+/** Active warnings of a scene from the distribution's source (none without one). */
+export function listSceneWarnings(scene: string): Promise<SceneWarning[]> {
+  return loadSceneWarnings ? loadSceneWarnings(scene) : Promise.resolve([])
+}
+
 export interface ConfirmOption {
   id: string
   label: string
