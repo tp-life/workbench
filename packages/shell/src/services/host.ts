@@ -1,3 +1,5 @@
+import { ApiError } from '@workbench/sdk'
+
 /*
  * Shell-wide host configuration (kernel v0.4): the storage prefix every local key, Web Lock and
  * window event of the shell is derived from, and the HTTP client the services use.
@@ -44,7 +46,7 @@ async function defaultApi<T>(path: string, init?: ApiInit): Promise<T> {
     } catch {
       data = text
     }
-    if (!res.ok) throw new Error((data && typeof data === 'object' && data.error) || `HTTP ${res.status}`)
+    if (!res.ok) throw new ApiError((data && typeof data === 'object' && data.error) || `HTTP ${res.status}`, res.status, data)
     return data as T
   } finally {
     if (timer) window.clearTimeout(timer)
@@ -59,4 +61,10 @@ export function shellApi<T>(path: string, init?: ApiInit): Promise<T> {
 /** Whether a distribution configured its own HTTP client. */
 export function hasShellApi(): boolean {
   return !!cfg.api
+}
+
+/** WebSocket URL of a same-origin path. */
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${window.location.host}${path}`
 }

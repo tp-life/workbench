@@ -631,3 +631,22 @@ export function connectEmbedBridge(targetOrigin = '*'): Promise<EmbedBridgeConne
     }
   })
 }
+
+// ---------------- HTTP errors (contract v2) ----------------
+
+/** Error thrown by the shell's API client for a non-2xx response (or a timeout). */
+export class ApiError extends Error {
+  status: number
+  /** Machine-readable reason sent by some endpoints. */
+  code?: string
+  /** True when the request was aborted by its timeout. */
+  timeout?: boolean
+  data?: any
+  constructor(message: string, status = 0, data?: any) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.data = data
+    this.code = data && typeof data === 'object' ? data.code : undefined
+  }
+}

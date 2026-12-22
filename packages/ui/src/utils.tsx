@@ -176,3 +176,39 @@ export function useMediaQuery(query: string): boolean {
 export const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 /** Name of the main modifier key on this platform. */
 export const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl'
+
+// ---------------------------------------------------------------- formatting
+
+/** "刚刚" / "N 分钟前" / "N 小时前", then "MM-DD HH:mm". */
+export function fmtAgo(iso?: string): string {
+  if (!iso) return ''
+  const t = new Date(iso).getTime()
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
+  if (s < 45) return '刚刚'
+  if (s < 3600) return `${Math.round(s / 60)} 分钟前`
+  if (s < 86400) return `${Math.round(s / 3600)} 小时前`
+  const d = new Date(t)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** "0 B" / "512 B" / "1.5 KB" … "GB". */
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let i = 0
+  let v = bytes
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+/** Local date and time (24h), "—" when empty. */
+export function formatTime(iso?: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { hour12: false })
+}

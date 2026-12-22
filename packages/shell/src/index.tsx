@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import '@workbench/ui/styles.css'
 import type { BrandPayload, WorkbenchModuleUI } from '@workbench/sdk'
 import { WorkbenchRoot, type SettingsTab } from './ShellApp'
+import { configureRouting } from './services/routing'
 
 export { WorkbenchRoot, type SettingsTab } from './ShellApp'
 export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
@@ -123,6 +124,8 @@ export interface CreateWorkbenchOptions {
 
 export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
   const modules = options.modules || []
+  // The modules' pages are the shell's routes ("#<id>/<tab>"); "workspace" is the overview.
+  configureRouting({ modules: () => ['workspace', ...modules.map((m) => m.id)] })
   return {
     mount(selectorOrEl: string | HTMLElement = '#root') {
       const target =
@@ -138,7 +141,7 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
 }
 
 // ---------------------------------------------------------------- shell services (kernel v0.4)
-export { configureShellHost, shellApi, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
+export { configureShellHost, shellApi, wsUrl, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
 export {
   canonicalModule,
   configureRouting,
@@ -233,3 +236,16 @@ export {
 } from './services/media/audio'
 export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoPlatform, type VideoPlayerApi, type VideoSlotRegistration, type VideoTrack } from './services/media/video'
 export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
+export { ShellChromeProvider, openPaletteEvent, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
+export {
+  ModuleFooterSettings,
+  ShellLayout,
+  ShellSidebarNav,
+  ShellSlotActionBar,
+  ShellSlotCardHost,
+  configureShellComponents,
+  type ModuleFooterSettingsProps,
+  type ShellComponents,
+  type ShellLayoutProps,
+} from './services/components'
+export { AIStatusCard } from './AIStatusCard'

@@ -46,6 +46,10 @@ import type {
   WorkbenchPageProps,
 } from '@workbench/sdk'
 import { HostUIProvider, useHostUI } from './services/hostUI'
+import { FeaturesProvider } from './services/features'
+import { LiveProvider, openPanelEvent, useLive, type LiveMessage, type OpenPanelRequest } from './services/live'
+import { openPaletteEvent } from './services/chrome'
+import { configureShellHost } from './services/host'
 import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
@@ -329,7 +333,6 @@ function ShellInner({
   const [activities, setActivities] = useState<ActivityItem[]>([])
   const [unreadCount, setUnreadCount] = useState(0)
   const [moduleSettings, setModuleSettings] = useState<Record<string, Record<string, any>>>({})
-  const [sseConnected, setSseConnected] = useState(false)
 
   const [navCollapsed, setNavCollapsed] = useState(false)
   const [editingHome, setEditingHome] = useState(false)
@@ -511,10 +514,11 @@ function ShellInner({
     })
   }, [isModuleEnabled])
 
-  // Connect live SSE bus and fan out domain events with targeted, debounced shell refreshes
+  // The live bus is the shell service's single stream (LiveProvider): fan out domain events with
+  // targeted, debounced shell refreshes.
+  const live = useLive()
+  const sseConnected = live.connected
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return
-    const es = new EventSource('/api/events/stream')
     const pendingTimers: Record<string, ReturnType<typeof setTimeout>> = {}
     const schedule = (key: string, fn: () => Promise<void>, delayMs = 300) => {
       if (pendingTimers[key]) clearTimeout(pendingTimers[key])
@@ -524,14 +528,20 @@ function ShellInner({
       }, delayMs)
     }
 
-    es.onopen = () => setSseConnected(true)
-    es.onerror = () => setSseConnected(false)
-    es.onmessage = (msg) => {
+    const off = live.subscribe((msg) => {
       try {
-        const ev = JSON.parse(msg.data) as WorkbenchLiveEvent
-        if (ev.type === 'hello') {
-          setSseConnected(true)
-          return
+        if (msg.type === 'hello') return
+        // Stream frames carry activity records nested; ctx.events gets the SDK's flat event.
+        const raw = msg as LiveMessage & Partial<WorkbenchLiveEvent>
+        const ev: WorkbenchLiveEvent = {
+          ...raw,
+          type: raw.type,
+          source: raw.source ?? raw.activity?.module,
+          summary: raw.summary ?? raw.activity?.title,
+          detail: raw.detail ?? raw.activity?.detail,
+          severity: raw.severity ?? raw.activity?.severity,
+          link: raw.link ?? raw.activity?.link,
+          seq: raw.seq ?? raw.activity?.seq,
         }
         liveSubsRef.current.forEach((cb) => {
           try {
@@ -565,15 +575,14 @@ function ShellInner({
           }
         }
       } catch {
-        // ignore malformed frames
+        // isolate refresh errors
       }
-    }
+    })
     return () => {
       Object.values(pendingTimers).forEach((timer) => clearTimeout(timer))
-      es.close()
-      setSseConnected(false)
+      off()
     }
-  }, [refreshActivity, refreshModulesAndTopology, refreshSettings, refreshSummary])
+  }, [live.subscribe, refreshActivity, refreshModulesAndTopology, refreshSettings, refreshSummary])
 
   // Lazy activation lifecycle for registered frontend modules
   const cleanupsRef = useRef<Map<string, CleanupFn>>(new Map())
@@ -617,13 +626,17 @@ function ShellInner({
     }
     const onOpenActivity = () => setActivityOpen(true)
     const onOpenSettings = () => setSettingsOpen(true)
+    const onOpenPalette = () => setCmdOpen(true)
+    const paletteEv = openPaletteEvent()
     window.addEventListener('keydown', onKey)
     window.addEventListener('workbench:open-activity', onOpenActivity)
     window.addEventListener('workbench:open-settings', onOpenSettings)
+    window.addEventListener(paletteEv, onOpenPalette)
     return () => {
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('workbench:open-activity', onOpenActivity)
       window.removeEventListener('workbench:open-settings', onOpenSettings)
+      window.removeEventListener(paletteEv, onOpenPalette)
     }
   }, [])
 
@@ -641,6 +654,24 @@ function ShellInner({
     setSyncFocusRef(ref)
     setSettingsOpen(true)
   }, [])
+  // Shell services (contract v2): settings requests from openLink / useShellChrome.
+  useEffect(() => {
+    const onOpenPanel = (e: Event) => {
+      const req = (e as CustomEvent<OpenPanelRequest>).detail
+      if (req?.kind === 'settings') openSettings(req.tab || 'general', req.ref)
+      else if (req?.kind === 'connectors') openSettings('extensions', req.ref)
+    }
+    const ev = openPanelEvent()
+    window.addEventListener(ev, onOpenPanel)
+    return () => window.removeEventListener(ev, onOpenPanel)
+  }, [openSettings])
+  // useLive().setCenterOpen(true) from a module opens the notification center.
+  useEffect(() => {
+    if (live.centerOpen) {
+      setActivityOpen(true)
+      live.setCenterOpen(false)
+    }
+  }, [live.centerOpen, live.setCenterOpen])
 
   // Runtime extensions (frontend plugins / external connectors) when the host serves them.
   const [hasExtensions, setHasExtensions] = useState(false)
@@ -2156,6 +2187,8 @@ export function WorkbenchRoot({
     ])
       .then(([b, auth]) => {
         const merged = { ...b, ...brandOverride }
+        // Shell services key their local storage, locks and events by the brand's storage prefix.
+        configureShellHost({ keyPrefix: merged.storage_prefix || merged.app_id || 'workbench' })
         setBrand(merged)
         document.title = merged.tagline ? `${merged.app_name} — ${merged.tagline}` : merged.app_name
         if (merged.primary_color) {
@@ -2277,6 +2310,8 @@ export function WorkbenchRoot({
 
   return (
     <HostUIProvider onNavigate={handleNavigate}>
+      <LiveProvider>
+      <FeaturesProvider>
       <MediaProvider storagePrefix={brand.storage_prefix} onNavigate={handleNavigate}>
         <ShellInner
           brand={brand}
@@ -2291,6 +2326,8 @@ export function WorkbenchRoot({
           extraSettingsTabs={extraSettingsTabs}
         />
       </MediaProvider>
+      </FeaturesProvider>
+      </LiveProvider>
     </HostUIProvider>
   )
 }

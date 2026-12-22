@@ -206,6 +206,11 @@ export function useHostUI(): ShellHostUIApi {
   return v.ui
 }
 
+/** notify() and raw confirm, or null outside a HostUIProvider. */
+export function useOptionalHostNotify(): Pick<HostUIContextValue, 'notify' | 'confirm'> | null {
+  return useContext(HostUICtx)
+}
+
 /** The shell's notify() and raw confirm (flagship ShellApi). */
 export function useHostNotify(): Pick<HostUIContextValue, 'notify' | 'confirm'> {
   const v = useContext(HostUICtx)

@@ -959,3 +959,4 @@ export function FullscreenComposer({
     document.body,
   )
 }
+export { PaneSaveBar, Widget } from './widgets'
