@@ -89,8 +89,8 @@ type Server struct {
 	// HealthExtender adjusts the unauthenticated /api/health body (host schema version, fields a
 	// desktop shell needs to attach to a running process, …).
 	HealthExtender func(body map[string]any)
-	// NoRecords drops the kernel structured records API (/collections/v1/*) for hosts that keep their
-	// own records storage (set Blobs to nil as well).
+	// NoRecords drops the structured records and blob API (/module-data/v1, /collections/v1,
+	// /blobs/v1) for hosts that keep their own records storage.
 	NoRecords bool
 	// NoSettings leaves out the kernel's /settings and /modules/{id}/toggle routes: the host keeps its
 	// own settings, and module enablement comes from the feature registry alone.
@@ -115,6 +115,7 @@ func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, 
 		sessions:     make(map[string]time.Time),
 		disabledMods: make(map[string]bool),
 	}
+	s.Blobs.Events = bus
 	if raw, ok, _ := st.GetSetting("disabled_modules"); ok && raw != "" {
 		var list []string
 		if json.Unmarshal([]byte(raw), &list) == nil {
@@ -224,7 +225,8 @@ func (s *Server) Router() http.Handler {
 		if s.Broker != nil {
 			s.Broker.Mount(r)
 		}
-		if s.Blobs != nil {
+		// Tier 2 structured collections and blobs (/module-data/v1, /collections/v1, /blobs/v1).
+		if s.Blobs != nil && !s.NoRecords {
 			s.Blobs.Mount(r)
 		}
 		if s.Extensions != nil {
@@ -232,16 +234,6 @@ func (s *Server) Router() http.Handler {
 		}
 		if s.Workspace != nil {
 			s.Workspace.Mount(r)
-		}
-
-		// Tier 2 structured sync collections HTTP API
-		if !s.NoRecords {
-			r.Route("/collections/v1/{moduleID}/{collection}", func(r chi.Router) {
-				r.Get("/", s.handleQueryCollection)
-				r.Get("/{recordID}", s.handleGetRecord)
-				r.Put("/{recordID}", s.handlePutRecord)
-				r.Delete("/{recordID}", s.handleDeleteRecord)
-			})
 		}
 
 		for _, m := range s.Modules {
@@ -828,96 +820,6 @@ func (s *Server) handleMarkActivityRead(w http.ResponseWriter, _ *http.Request) 
 	if err := s.Store.MarkAllActivityRead(); err != nil {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
 		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleQueryCollection(w http.ResponseWriter, r *http.Request) {
-	modID := chi.URLParam(r, "moduleID")
-	col := chi.URLParam(r, "collection")
-	items, err := s.Store.QueryModuleRecords(modID, col, store.RecordQuery{
-		IdxStr1: r.URL.Query().Get("idx_str_1"),
-		IdxStr2: r.URL.Query().Get("idx_str_2"),
-		Search:  r.URL.Query().Get("q"),
-		OrderBy: r.URL.Query().Get("order_by"),
-	})
-	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"records": items})
-}
-
-func (s *Server) handleGetRecord(w http.ResponseWriter, r *http.Request) {
-	rec, err := s.Store.GetModuleRecord(chi.URLParam(r, "moduleID"), chi.URLParam(r, "collection"), chi.URLParam(r, "recordID"))
-	if errors.Is(err, store.ErrNotFound) {
-		httpx.WriteErr(w, http.StatusNotFound, httpx.ErrNotFound)
-		return
-	}
-	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, rec)
-}
-
-func (s *Server) handlePutRecord(w http.ResponseWriter, r *http.Request) {
-	modID := chi.URLParam(r, "moduleID")
-	col := chi.URLParam(r, "collection")
-	recID := chi.URLParam(r, "recordID")
-	var body struct {
-		Body       map[string]any    `json:"body"`
-		Secrets    map[string]string `json:"secrets,omitempty"`
-		IdxStr1    string            `json:"idx_str_1,omitempty"`
-		IdxStr2    string            `json:"idx_str_2,omitempty"`
-		IdxNum1    float64           `json:"idx_num_1,omitempty"`
-		SearchText string            `json:"search_text,omitempty"`
-		LocalOnly  bool              `json:"local_only,omitempty"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, store.MaxRecordBytes+4096)).Decode(&body); err != nil {
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	}
-	rec := store.ModuleRecord{
-		ModuleID:   modID,
-		Collection: col,
-		RecordID:   recID,
-		Body:       body.Body,
-		Secrets:    body.Secrets,
-		IdxStr1:    body.IdxStr1,
-		IdxStr2:    body.IdxStr2,
-		IdxNum1:    body.IdxNum1,
-		SearchText: body.SearchText,
-		LocalOnly:  body.LocalOnly,
-	}
-	if err := s.Store.UpsertModuleRecord(rec, ""); err != nil {
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if s.Bus != nil {
-		s.Bus.Publish(events.Event{
-			Type:    events.TypeModuleDataChanged,
-			Source:  modID,
-			Payload: map[string]any{"module_id": modID, "collection": col, "record_id": recID, "source": "local"},
-		})
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleDeleteRecord(w http.ResponseWriter, r *http.Request) {
-	modID := chi.URLParam(r, "moduleID")
-	col := chi.URLParam(r, "collection")
-	recID := chi.URLParam(r, "recordID")
-	if err := s.Store.DeleteModuleRecord(modID, col, recID); err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	if s.Bus != nil {
-		s.Bus.Publish(events.Event{
-			Type:    events.TypeModuleDataChanged,
-			Source:  modID,
-			Payload: map[string]any{"module_id": modID, "collection": col, "record_id": recID, "deleted": true, "source": "local"},
-		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -211,8 +211,8 @@ func WithIdempotencyStore(st core.IdempotencyStore) Option {
 	return func(o *options) { o.idempotency = st }
 }
 
-// WithoutKernelRecords drops the kernel structured records API (/collections/v1/*) and module data
-// service, for hosts with their own records storage.
+// WithoutKernelRecords drops the structured records and blob API (/module-data/v1, /collections/v1,
+// /blobs/v1, and the plugin /db and /blobs routes), for hosts with their own records storage.
 func WithoutKernelRecords() Option {
 	return func(o *options) { o.noRecords = true }
 }
@@ -384,6 +384,9 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 			ext.Plugins.AI = app.ai
 		}
 		ext.Connectors.PrivateNetAllowed = func() bool { return !resolved.IsServer() || resolved.AllowExec }
+		if o.noRecords {
+			ext.Data = nil
+		}
 		app.ext = ext
 	}
 	return app, nil
@@ -572,6 +575,15 @@ func (a *App) BuildHandler() http.Handler {
 		srv.NoSettings = a.opts.noSettings
 		if a.opts.noRecords {
 			srv.NoRecords, srv.Blobs = true, nil
+		} else {
+			// One records service serves the panel routes, the plugin /db and /blobs routes, and
+			// uploads blob copies through the sync engine.
+			if a.ext != nil && a.ext.Data != nil {
+				srv.Blobs = a.ext.Data
+			}
+			if a.sync != nil {
+				srv.Blobs.Blobs = a.sync
+			}
 		}
 		rules := append([]features.CapRule(nil), a.opts.capRules...)
 		for _, m := range a.mods {

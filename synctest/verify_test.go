@@ -8,6 +8,7 @@ import (
 
 	"github.com/tp-life/workbench/crypto"
 	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
 	"github.com/tp-life/workbench/synctest"
 )
 
@@ -24,7 +25,7 @@ func (a *kernelRecordAdapter) PendingOutboxCount(mod string) (int, error) {
 }
 
 func (a *kernelRecordAdapter) ExportAll(_ context.Context, includeCreds bool) ([]synctest.Record, error) {
-	recs, err := a.st.QueryModuleRecords("demo-mod", "items", store.RecordQuery{Limit: 100})
+	recs, _, err := a.st.QueryModuleRecords(store.ModuleRecordQuery{ModuleID: "demo-mod", Collection: "items", Limit: 100})
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +34,7 @@ func (a *kernelRecordAdapter) ExportAll(_ context.Context, includeCreds bool) ([
 		if r.LocalOnly {
 			continue
 		}
-		full, err := a.st.GetModuleRecord(r.ModuleID, r.Collection, r.RecordID)
+		full, err := a.st.GetModuleRecord(r.ModuleID, r.Collection, r.ID, true)
 		if err != nil {
 			return nil, err
 		}
@@ -44,7 +45,7 @@ func (a *kernelRecordAdapter) ExportAll(_ context.Context, includeCreds bool) ([
 		h, _ := synctest.CanonicalHash(full)
 		out = append(out, synctest.Record{
 			EntityType: "record",
-			EntityID:   store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.RecordID),
+			EntityID:   store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.ID),
 			Hash:       h,
 			Payload:    raw,
 			FieldHLCs:  full.FieldHLCs,
@@ -79,7 +80,7 @@ func (a *kernelRecordAdapter) ApplyRemote(ctx context.Context, rec synctest.Reco
 	if err := json.Unmarshal(rec.Payload, &mr); err != nil {
 		return synctest.ApplyOutcome{}, err
 	}
-	if err := a.st.SyncApplyModuleRecord(mr, includeCreds); err != nil {
+	if err := a.st.SyncUpsertModuleRecord(mr, includeCreds); err != nil {
 		return synctest.ApplyOutcome{}, err
 	}
 	return synctest.ApplyOutcome{Applied: true, NeedsPush: false, NewHash: rec.Hash, NewHLC: rec.HLC}, nil
@@ -93,7 +94,7 @@ func (a *kernelRecordAdapter) RestoreSnapshot(_ context.Context, records []synct
 		}
 		var mr store.ModuleRecord
 		if json.Unmarshal(r.Payload, &mr) == nil {
-			if a.st.SyncApplyModuleRecord(mr, includeCreds) == nil {
+			if a.st.SyncUpsertModuleRecord(mr, includeCreds) == nil {
 				n++
 			}
 		}
@@ -127,31 +128,59 @@ func TestKernelVerifyAdapter(t *testing.T) {
 		DeviceB:       adB,
 		DeviceBOutbox: adB,
 		SeedDeviceA: func(t *testing.T) (string, string) {
-			err := stA.UpsertModuleRecord(store.ModuleRecord{
-				ModuleID:   "demo-mod",
-				Collection: "items",
-				RecordID:   "r1",
-				Body:       map[string]any{"title": "Alpha", "step": 1},
-			}, "0001760000001-0000-dev-a")
-			if err != nil {
+			if _, err := stA.PutModuleRecord(store.ModuleRecordInput{
+				ModuleID: "demo-mod", Collection: "items", ID: "r1",
+				Data: json.RawMessage(`{"title":"Alpha","step":1}`),
+			}, false); err != nil {
 				t.Fatal(err)
 			}
 			return "record", store.ModuleRecordSyncID("demo-mod", "items", "r1")
 		},
 		MutateDeviceA: func(t *testing.T) {
-			err := stA.UpsertModuleRecord(store.ModuleRecord{
-				ModuleID:   "demo-mod",
-				Collection: "items",
-				RecordID:   "r1",
-				Body:       map[string]any{"title": "Alpha", "step": 2},
-			}, "0001760000002-0000-dev-a")
-			if err != nil {
+			if _, err := stA.PatchModuleRecord(store.ModuleRecordPatch{
+				ModuleID: "demo-mod", Collection: "items", ID: "r1", Patch: map[string]any{"step": 2},
+			}, false); err != nil {
 				t.Fatal(err)
 			}
 		},
 		DeleteDeviceA: func(t *testing.T) {
-			if err := stA.DeleteModuleRecord("demo-mod", "items", "r1"); err != nil {
+			if _, err := stA.DeleteModuleRecord("demo-mod", "items", "r1"); err != nil {
 				t.Fatal(err)
+			}
+		},
+	})
+}
+
+// The kernel's own module_records adapter passes the exported compliance suite (natural-key
+// UUIDv5, 0-byte second sync, update, delete, snapshot restore).
+func TestRecordsAdapterCompliance(t *testing.T) {
+	stA := openKernelStore(t, "ra")
+	stB := openKernelStore(t, "rb")
+	synctest.VerifySyncAdapter(t, synctest.SyncHarness{
+		DeviceA:       syncer.NewRecordsAdapter(stA),
+		DeviceB:       syncer.NewRecordsAdapter(stB),
+		DeviceBOutbox: stB.SyncTables,
+		SeedDeviceA: func(t *testing.T) (string, string) {
+			if _, err := stA.PutModuleRecord(store.ModuleRecordInput{
+				ModuleID: "reading-tracker", Collection: "books", ID: "ddia-2026",
+				Data:    json.RawMessage(`{"title":"Designing Data-Intensive Applications","chapter":3,"rating":5}`),
+				Secrets: map[string]string{"api_note": "secret-token"},
+				IdxStr1: "reading", IdxNum1: 3, SearchText: "DDIA Kleppmann distributed systems",
+			}, true); err != nil {
+				t.Fatalf("PutModuleRecord seed: %v", err)
+			}
+			return "record", store.ModuleRecordSyncID("reading-tracker", "books", "ddia-2026")
+		},
+		MutateDeviceA: func(t *testing.T) {
+			if _, err := stA.PatchModuleRecord(store.ModuleRecordPatch{
+				ModuleID: "reading-tracker", Collection: "books", ID: "ddia-2026", Patch: map[string]any{"chapter": 7},
+			}, false); err != nil {
+				t.Fatalf("PatchModuleRecord: %v", err)
+			}
+		},
+		DeleteDeviceA: func(t *testing.T) {
+			if _, err := stA.DeleteModuleRecord("reading-tracker", "books", "ddia-2026"); err != nil {
+				t.Fatalf("DeleteModuleRecord: %v", err)
 			}
 		},
 	})

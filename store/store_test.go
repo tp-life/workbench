@@ -2,9 +2,12 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tp-life/workbench/crypto"
 	"github.com/tp-life/workbench/module"
@@ -56,7 +59,14 @@ func TestSplitSchemaMigrationAndNamespaceGuard(t *testing.T) {
 	}
 }
 
-func TestModuleRecordsSyncNoReEmitAndFieldMerge(t *testing.T) {
+func countOutbox(t *testing.T, st *Store) int {
+	t.Helper()
+	var n int
+	_ = st.DB().QueryRow(`SELECT COUNT(1) FROM sync_outbox`).Scan(&n)
+	return n
+}
+
+func TestModuleRecordsWritesHLCsAndNoReEmit(t *testing.T) {
 	dir := t.TempDir()
 	cip, _ := crypto.LoadOrCreate(filepath.Join(dir, "master.key"))
 	st, err := Open(filepath.Join(dir, "sync.db"), cip)
@@ -65,100 +75,184 @@ func TestModuleRecordsSyncNoReEmitAndFieldMerge(t *testing.T) {
 	}
 	defer st.Close()
 
-	err = st.UpsertModuleRecord(ModuleRecord{
-		ModuleID:   "cover-studio",
-		Collection: "projects",
-		RecordID:   "p1",
-		Body:       map[string]any{"title": "Local Title", "width": float64(1200)},
-		Secrets:    map[string]string{"token": "sec-123"},
-	}, "000100-0000-devA")
+	rec, err := st.PutModuleRecord(ModuleRecordInput{
+		ModuleID: "cover-studio", Collection: "projects", ID: "p1",
+		Data:    json.RawMessage(`{"title":"Local Title","width":1200}`),
+		Secrets: map[string]string{"token": "sec-123"},
+		IdxStr1: "draft",
+	}, true)
 	if err != nil {
-		t.Fatalf("upsert: %v", err)
+		t.Fatalf("put: %v", err)
 	}
-
-	var outboxCount int
-	_ = st.DB().QueryRow(`SELECT COUNT(1) FROM sync_outbox`).Scan(&outboxCount)
-	if outboxCount != 1 {
-		t.Fatalf("expected 1 outbox entry for portable record, got %d", outboxCount)
+	if rec.Secrets["token"] != "sec-123" || len(rec.SecretsSet) != 1 || rec.FieldHLCs["title"] == "" || rec.FieldHLCs["__secrets"] == "" {
+		t.Fatalf("unexpected record after put: %+v", rec)
 	}
-	_, _ = st.DB().Exec(`DELETE FROM sync_outbox`)
+	if n := countOutbox(t, st); n != 1 {
+		t.Fatalf("expected 1 outbox entry for a synced record, got %d", n)
+	}
+	titleHLC := rec.FieldHLCs["title"]
 
-	// Remote replay updates "height" with newer HLC and tries stale "title" with older HLC;
-	// must merge cleanly AND emit 0 new outbox entries!
-	err = st.SyncApplyModuleRecord(ModuleRecord{
-		ModuleID:   "cover-studio",
-		Collection: "projects",
-		RecordID:   "p1",
-		Body:       map[string]any{"title": "Stale Remote", "height": float64(630)},
-		FieldHLCs:  map[string]string{"title": "000050-0000-devB", "height": "000200-0000-devB"},
+	// A patch advances only the changed field's HLC; nil deletes a top-level key.
+	patched, err := st.PatchModuleRecord(ModuleRecordPatch{
+		ModuleID: "cover-studio", Collection: "projects", ID: "p1",
+		Patch: map[string]any{"width": nil, "height": 630},
 	}, false)
 	if err != nil {
-		t.Fatalf("sync apply: %v", err)
+		t.Fatalf("patch: %v", err)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(patched.Data, &doc)
+	if doc["title"] != "Local Title" || doc["height"] != float64(630) || doc["width"] != nil {
+		t.Fatalf("unexpected patched document: %v", doc)
+	}
+	if patched.FieldHLCs["title"] != titleHLC || patched.FieldHLCs["height"] == "" {
+		t.Fatalf("patch must keep unchanged field HLCs: %v", patched.FieldHLCs)
+	}
+	if patched.Secrets != nil || len(patched.SecretsSet) != 1 {
+		t.Fatalf("reveal=false must hide secrets but list their keys: %+v", patched)
 	}
 
-	_ = st.DB().QueryRow(`SELECT COUNT(1) FROM sync_outbox`).Scan(&outboxCount)
-	if outboxCount != 0 {
-		t.Fatalf("SyncApplyModuleRecord must never re-emit to outbox, got %d", outboxCount)
+	// Sync-engine writes never re-emit to the outbox.
+	_, _ = st.DB().Exec(`DELETE FROM sync_outbox`)
+	if err := st.SyncUpsertModuleRecord(ModuleRecord{
+		ModuleID: "cover-studio", Collection: "projects", ID: "p2",
+		Data: json.RawMessage(`{"title":"Remote"}`), CreatedAt: time.Now(),
+	}, false); err != nil {
+		t.Fatalf("sync upsert: %v", err)
+	}
+	if err := st.SyncDeleteModuleRecord("cover-studio", "projects", "p2"); err != nil {
+		t.Fatalf("sync delete: %v", err)
+	}
+	if n := countOutbox(t, st); n != 0 {
+		t.Fatalf("sync writes must not re-emit, got %d outbox entries", n)
 	}
 
-	got, err := st.GetModuleRecord("cover-studio", "projects", "p1")
+	// Search (FTS5 over string fields), index filters, total and stats.
+	items, total, err := st.QueryModuleRecords(ModuleRecordQuery{ModuleID: "cover-studio", Collection: "projects", Search: "Local"})
+	if err != nil || total != 1 || len(items) != 1 || items[0].ID != "p1" {
+		t.Fatalf("search: items=%+v total=%d err=%v", items, total, err)
+	}
+	if items, total, _ := st.QueryModuleRecords(ModuleRecordQuery{ModuleID: "cover-studio", IdxStr1: "draft"}); total != 1 || items[0].ID != "p1" {
+		t.Fatalf("idx_str_1 filter: %+v", items)
+	}
+	stats, err := st.ModuleRecordsStats()
+	if err != nil || len(stats) != 1 || stats[0].TotalRecords != 1 || stats[0].SyncedBytes <= 0 {
+		t.Fatalf("stats: %+v err=%v", stats, err)
+	}
+
+	// Switching a synced record to local_only tombstones it remotely; local-only writes stay off the outbox.
+	_, _ = st.DB().Exec(`DELETE FROM sync_outbox`)
+	if _, err := st.PutModuleRecord(ModuleRecordInput{ModuleID: "cover-studio", Collection: "projects", ID: "p1", Data: json.RawMessage(`{}`), LocalOnly: true}, false); err != nil {
+		t.Fatalf("put local_only: %v", err)
+	}
+	var deleted int
+	_ = st.DB().QueryRow(`SELECT COUNT(1) FROM sync_outbox WHERE deleted = 1`).Scan(&deleted)
+	if countOutbox(t, st) != 1 || deleted != 1 {
+		t.Fatalf("expected a single tombstone when a record turns local_only")
+	}
+	if list, _ := st.ListSyncedModuleRecords(); len(list) != 0 {
+		t.Fatalf("local_only records must not be listed for sync: %+v", list)
+	}
+
+	// Purge removes every record of the module.
+	if err := st.PurgeModuleRecords("cover-studio"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if _, total, _ := st.QueryModuleRecords(ModuleRecordQuery{ModuleID: "cover-studio"}); total != 0 {
+		t.Fatalf("purge left %d records", total)
+	}
+}
+
+func TestModuleRecordsLegacyKernelLayoutMigrates(t *testing.T) {
+	dir := t.TempDir()
+	cip, _ := crypto.LoadOrCreate(filepath.Join(dir, "master.key"))
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// A database written by the v0.2 kernel: record_id / body_json / field_hlcs with del: stamps,
+	// TEXT sealed_secret, size_bytes / mime_type blobs and an FTS table on search_text.
+	raw, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("get merged: %v", err)
+		t.Fatal(err)
 	}
-	if got.Body["title"] != "Local Title" || got.Body["height"] != float64(630) || got.Body["width"] != float64(1200) {
-		t.Fatalf("unexpected field-merged body: %#v", got.Body)
-	}
-	if got.Secrets["token"] != "sec-123" {
-		t.Fatalf("expected local secret preserved when includeCredentials=false, got %#v", got.Secrets)
-	}
-
-	// Verify full-text search & collection quota statistics.
-	hits, err := st.QueryModuleRecords("cover-studio", "projects", RecordQuery{Search: "Local"})
-	if err != nil || len(hits) != 1 || hits[0].RecordID != "p1" {
-		t.Fatalf("expected search hit for 'Local', got %+v (err=%v)", hits, err)
-	}
-	stats, err := st.ListModuleCollectionStats("cover-studio")
-	if err != nil || len(stats) != 1 || stats[0].RecordCount != 1 || stats[0].SyncedBytes <= 0 {
-		t.Fatalf("unexpected collection stats: %+v (err=%v)", stats, err)
-	}
-
-	// Verify unchanged field keeps its original HLC, deleted field records del:<key>, and ClearSecrets clears secrets.
-	if err := st.UpsertModuleRecord(ModuleRecord{
-		ModuleID:     "cover-studio",
-		Collection:   "projects",
-		RecordID:     "p1",
-		Body:         map[string]any{"title": "Local Title", "height": float64(720)}, // "width" deleted, "title" unchanged
-		ClearSecrets: true,
-	}, "000300-0000-devA"); err != nil {
-		t.Fatalf("upsert update: %v", err)
-	}
-	afterLocal, err := st.GetModuleRecord("cover-studio", "projects", "p1")
+	sealed, err := cip.Encrypt(`{"token":"t-1"}`)
 	if err != nil {
-		t.Fatalf("get after local update: %v", err)
+		t.Fatal(err)
 	}
-	if afterLocal.FieldHLCs["title"] != "000100-0000-devA" {
-		t.Fatalf("unchanged field 'title' HLC was overwritten: %v", afterLocal.FieldHLCs)
+	now := time.Now().UTC()
+	for _, q := range []string{
+		`CREATE TABLE module_records (module_id TEXT NOT NULL, collection TEXT NOT NULL, record_id TEXT NOT NULL,
+			body_json TEXT NOT NULL DEFAULT '{}', sealed_secret TEXT NOT NULL DEFAULT '', field_hlcs TEXT NOT NULL DEFAULT '{}',
+			idx_str_1 TEXT NOT NULL DEFAULT '', idx_str_2 TEXT NOT NULL DEFAULT '', idx_num_1 REAL NOT NULL DEFAULT 0,
+			search_text TEXT NOT NULL DEFAULT '', local_only INTEGER NOT NULL DEFAULT 0, created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL, PRIMARY KEY (module_id, collection, record_id))`,
+		`CREATE INDEX idx_mod_rec_s1 ON module_records(module_id, collection, idx_str_1, idx_num_1 DESC)`,
+		`CREATE TABLE module_blobs (sha256 TEXT PRIMARY KEY, module_id TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT 'application/octet-stream', synced INTEGER NOT NULL DEFAULT 0, created_at DATETIME NOT NULL)`,
+		`CREATE VIRTUAL TABLE module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`,
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("seed legacy schema: %v", err)
+		}
 	}
-	if afterLocal.FieldHLCs["del:width"] != "000300-0000-devA" {
-		t.Fatalf("deleted field 'width' tombstone missing: %v", afterLocal.FieldHLCs)
+	if _, err := raw.Exec(`INSERT INTO module_records VALUES ('pomodoro','sessions','s1','{"label":"Deep work","minutes":25}',?,
+		'{"label":"0001-0-a","minutes":"0001-0-a","del:note":"0002-0-a"}','focus','',25,'',0,?,?)`, sealed, now, now); err != nil {
+		t.Fatal(err)
 	}
-	if len(afterLocal.Secrets) != 0 {
-		t.Fatalf("expected ClearSecrets to clear secrets, got %v", afterLocal.Secrets)
+	if _, err := raw.Exec(`INSERT INTO module_records VALUES ('pomodoro','sessions','s2','{"label":"Local"}','','{}','','',0,'',1,?,?)`, now, now); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := raw.Exec(`INSERT INTO module_blobs VALUES ('`+strings.Repeat("a", 64)+`','pomodoro',3,'text/plain',1,?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
 
-	// Stale remote replay containing "width" with older HLC must NOT resurrect deleted "width".
-	if err := st.SyncApplyModuleRecord(ModuleRecord{
-		ModuleID:   "cover-studio",
-		Collection: "projects",
-		RecordID:   "p1",
-		Body:       map[string]any{"title": "Local Title", "width": float64(1200)},
-		FieldHLCs:  map[string]string{"title": "000100-0000-devA", "width": "000150-0000-devB"},
-	}, true); err != nil {
-		t.Fatalf("sync apply stale width: %v", err)
+	st, err := Open(dbPath, cip)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
 	}
-	afterStale, _ := st.GetModuleRecord("cover-studio", "projects", "p1")
-	if _, resurrected := afterStale.Body["width"]; resurrected {
-		t.Fatalf("deleted field 'width' was resurrected by older remote HLC: %#v", afterStale.Body)
+	cols := st.tableColumns("module_records")
+	if !cols["id"] || !cols["data_json"] || !cols["field_hlcs_json"] || cols["record_id"] {
+		t.Fatalf("module_records not migrated: %v", cols)
+	}
+	if b := st.tableColumns("module_blobs"); !b["size"] || !b["mime"] {
+		t.Fatalf("module_blobs not migrated: %v", b)
+	}
+	rec, err := st.GetModuleRecord("pomodoro", "sessions", "s1", true)
+	if err != nil {
+		t.Fatalf("get migrated record: %v", err)
+	}
+	if string(rec.Data) != `{"label":"Deep work","minutes":25}` || rec.Secrets["token"] != "t-1" || rec.IdxStr1 != "focus" || rec.IdxNum1 != 25 {
+		t.Fatalf("migrated record: %+v", rec)
+	}
+	if _, ok := rec.FieldHLCs["del:note"]; ok || rec.FieldHLCs["label"] != "0001-0-a" {
+		t.Fatalf("migrated field HLCs: %v", rec.FieldHLCs)
+	}
+	local, err := st.GetModuleRecord("pomodoro", "sessions", "s2", true)
+	if err != nil || !local.LocalOnly || len(local.SecretsSet) != 0 {
+		t.Fatalf("migrated local_only record: %+v err=%v", local, err)
+	}
+	if items, total, _ := st.QueryModuleRecords(ModuleRecordQuery{ModuleID: "pomodoro", Search: "Deep"}); total != 1 || items[0].ID != "s1" {
+		t.Fatalf("FTS not rebuilt: %+v", items)
+	}
+	if blob, err := st.GetModuleBlobMeta(strings.Repeat("a", 64)); err != nil || blob.Size != 3 || blob.MIME != "text/plain" || !blob.Synced {
+		t.Fatalf("migrated blob: %+v err=%v", blob, err)
+	}
+	if v, _ := st.ModuleSchemaVersion(RecordsSchemaModule); v != RecordsSchemaVersion {
+		t.Fatalf("records schema version = %d", v)
+	}
+	if _, err := st.PutModuleRecord(ModuleRecordInput{ModuleID: "pomodoro", Collection: "sessions", ID: "s3", Data: json.RawMessage(`{}`)}, false); err != nil {
+		t.Fatalf("write after migration: %v", err)
+	}
+	_ = st.Close()
+
+	// Reopening is a no-op.
+	st2, err := Open(dbPath, cip)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+	if _, total, _ := st2.QueryModuleRecords(ModuleRecordQuery{ModuleID: "pomodoro"}); total != 3 {
+		t.Fatalf("reopen lost records: total=%d", total)
 	}
 }
 

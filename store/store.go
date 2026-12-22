@@ -86,13 +86,7 @@ type Store struct {
 	beforeMigrate   func(moduleID string, db *sql.DB) error
 	syncDefaults    func() SyncSettings
 
-	hasFTS5     bool
-	recIDCol    string
-	recBodyCol  string
-	recHLCCol   string
-	ftsBodyCol  string
-	blobSizeCol string
-	blobMimeCol string
+	sharedSync *SyncTables
 }
 
 // WrapOption configures a Store created via Wrap over a host-owned SQLite connection.
@@ -116,6 +110,12 @@ func WithBeforeMigrate(fn func(moduleID string, db *sql.DB) error) WrapOption {
 	return func(s *Store) { s.beforeMigrate = fn }
 }
 
+// WithSyncTables makes the wrapped Store use the host's sync ledger, so kernel writes (structured
+// records, settings) take their HLCs from the host's sync clock and share its device ID.
+func WithSyncTables(t *SyncTables) WrapOption {
+	return func(s *Store) { s.sharedSync = t }
+}
+
 // WithSkipKernelUserVersion prevents migrateKernel from validating or modifying PRAGMA user_version
 // when wrapping a host-managed legacy SQLite database.
 func WithSkipKernelUserVersion() WrapOption {
@@ -129,15 +129,9 @@ func Wrap(db *sql.DB, cipher *crypto.Cipher, opts ...WrapOption) (*Store, error)
 		return nil, errors.New("workbench/store: nil db")
 	}
 	st := &Store{
-		db:          db,
-		cipher:      cipher,
-		borrowed:    true,
-		recIDCol:    "record_id",
-		recBodyCol:  "body_json",
-		recHLCCol:   "field_hlcs",
-		ftsBodyCol:  "search_text",
-		blobSizeCol: "size_bytes",
-		blobMimeCol: "mime_type",
+		db:       db,
+		cipher:   cipher,
+		borrowed: true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -162,14 +156,8 @@ func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	st := &Store{
-		db:          db,
-		cipher:      cipher,
-		recIDCol:    "record_id",
-		recBodyCol:  "body_json",
-		recHLCCol:   "field_hlcs",
-		ftsBodyCol:  "search_text",
-		blobSizeCol: "size_bytes",
-		blobMimeCol: "mime_type",
+		db:     db,
+		cipher: cipher,
 	}
 	if err := st.migrateKernel(); err != nil {
 		_ = db.Close()
@@ -309,87 +297,57 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     PRIMARY KEY (module, remote_device_id)
 );
 
-CREATE TABLE IF NOT EXISTS module_records (
-    module_id     TEXT NOT NULL,
-    collection    TEXT NOT NULL,
-    record_id     TEXT NOT NULL,
-    body_json     TEXT NOT NULL DEFAULT '{}',
-    sealed_secret TEXT NOT NULL DEFAULT '',
-    field_hlcs    TEXT NOT NULL DEFAULT '{}',
-    idx_str_1     TEXT NOT NULL DEFAULT '',
-    idx_str_2     TEXT NOT NULL DEFAULT '',
-    idx_num_1     REAL NOT NULL DEFAULT 0,
-    search_text   TEXT NOT NULL DEFAULT '',
-    local_only    INTEGER NOT NULL DEFAULT 0,
-    created_at    DATETIME NOT NULL,
-    updated_at    DATETIME NOT NULL,
-    PRIMARY KEY (module_id, collection, record_id)
-);
-CREATE INDEX IF NOT EXISTS idx_mod_rec_s1 ON module_records(module_id, collection, idx_str_1, idx_num_1 DESC);
-CREATE INDEX IF NOT EXISTS idx_mod_rec_s2 ON module_records(module_id, collection, idx_str_2, updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS module_blobs (
-    sha256     TEXT PRIMARY KEY,
-    module_id  TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    mime_type  TEXT NOT NULL DEFAULT 'application/octet-stream',
-    synced     INTEGER NOT NULL DEFAULT 0,
-    created_at DATETIME NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_mod_blobs_mod ON module_blobs(module_id, created_at DESC);
 `
+	// Older kernel databases may lack search_text; the records layout migration selects it.
+	_, _ = s.db.Exec(`ALTER TABLE module_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''`)
+	rebuildFTS, err := s.migrateRecordsLayout()
+	if err != nil {
+		return fmt.Errorf("migrate module_records layout: %w", err)
+	}
 	if _, err := s.db.Exec(kernelDDL); err != nil {
 		return fmt.Errorf("migrate kernel tables: %w", err)
 	}
+	if _, err := s.db.Exec(recordsDDL); err != nil {
+		return fmt.Errorf("migrate module_records: %w", err)
+	}
+	// FTS5 is optional: queries fall back to LIKE when the virtual table is missing.
+	_, _ = s.db.Exec(recordsFTSDDL)
+	if rebuildFTS {
+		s.rebuildRecordsFTS()
+	}
+	_, _ = s.db.Exec(`
+		INSERT INTO _module_schema_versions (module_id, version, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(module_id) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at
+		WHERE _module_schema_versions.version < excluded.version
+	`, RecordsSchemaModule, RecordsSchemaVersion, time.Now().UTC())
 	if err := s.migrateSyncLedger(); err != nil {
 		return fmt.Errorf("migrate sync ledger: %w", err)
 	}
-	s.SyncTables = NewSyncTables(s.db, s.cipher)
-	s.SyncTables.SetDeviceIDFunc(func() string {
-		if s.cipher == nil {
-			return ""
-		}
-		cfg, err := s.GetSyncSettings()
-		if err != nil {
-			return ""
-		}
-		return cfg.DeviceID
-	})
+	if s.sharedSync != nil {
+		// The host owns the ledger, its clock and its device ID.
+		s.SyncTables = s.sharedSync
+	} else {
+		s.SyncTables = NewSyncTables(s.db, s.cipher)
+		s.SyncTables.SetDeviceIDFunc(func() string {
+			if s.cipher == nil {
+				return ""
+			}
+			cfg, err := s.GetSyncSettings()
+			if err != nil {
+				return ""
+			}
+			return cfg.DeviceID
+		})
+	}
 
 	// Detect existing Dashbord flagship column names if opened against an upgraded dashbord.db.
 	setCols := s.tableColumns("app_settings")
 	if setCols["value_enc"] && !setCols["value"] {
 		s.settingsEncOnly = true
 	}
-	recCols := s.tableColumns("module_records")
-	if recCols["id"] && !recCols["record_id"] {
-		s.recIDCol = "id"
-	}
-	if recCols["data_json"] && !recCols["body_json"] {
-		s.recBodyCol = "data_json"
-	}
-	if recCols["field_hlcs_json"] && !recCols["field_hlcs"] {
-		s.recHLCCol = "field_hlcs_json"
-	}
-	blobCols := s.tableColumns("module_blobs")
-	if blobCols["size"] && !blobCols["size_bytes"] {
-		s.blobSizeCol = "size"
-	}
-	if blobCols["mime"] && !blobCols["mime_type"] {
-		s.blobMimeCol = "mime"
-	}
-
 	// Idempotent column & FTS5 upgrade for existing v1 databases.
-	_, _ = s.db.Exec(`ALTER TABLE module_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sync_state ADD COLUMN local_hlc TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sync_conflicts ADD COLUMN copy_id TEXT NOT NULL DEFAULT ''`)
-	ftsCols := s.tableColumns("module_records_fts")
-	if ftsCols["search_body"] && !ftsCols["search_text"] {
-		s.ftsBodyCol = "search_body"
-		s.hasFTS5 = true
-	} else if _, ftsErr := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS module_records_fts USING fts5(module_id UNINDEXED, collection UNINDEXED, record_id UNINDEXED, search_text)`); ftsErr == nil {
-		s.hasFTS5 = true
-	}
 	if !s.skipKernelUV && uv < KernelSchemaVersion {
 		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, KernelSchemaVersion)); err != nil {
 			return fmt.Errorf("set kernel user_version: %w", err)

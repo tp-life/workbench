@@ -5,7 +5,6 @@
 package extensions
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"github.com/tp-life/workbench/extensions/plugins"
 	"github.com/tp-life/workbench/httpx"
 	"github.com/tp-life/workbench/module"
+	"github.com/tp-life/workbench/moduledata"
 	"github.com/tp-life/workbench/store"
 	"github.com/tp-life/workbench/syncer"
 )
@@ -28,6 +28,9 @@ import (
 type Host struct {
 	Plugins    *plugins.Module
 	Connectors *connectors.Module
+	// Data serves the plugin /db and /blobs routes (New sets a default; an app shares its own, and
+	// nil leaves those routes answering 503).
+	Data *moduledata.Service
 
 	st         *store.Store
 	pluginSQL  *plugins.SQLStore
@@ -57,8 +60,10 @@ func New(st *store.Store, brk *broker.Broker, bus *events.Bus, dataDir string) *
 	h.Plugins = plugins.New(h.pluginSQL, h.pluginsDir)
 	h.Plugins.Events = bus
 	h.Plugins.Broker = brk
-	h.Plugins.OnPurgeData = h.purgeRecords
-	h.Plugins.AddHostRoutes(h.dataRoutes()...)
+	h.Plugins.OnPurgeData = st.PurgeModuleRecords
+	h.Data = moduledata.New(st, dataDir)
+	h.Data.Events = bus
+	h.Plugins.AddHostRoutes(DataRoutes(func() *moduledata.Service { return h.Data })...)
 
 	h.Connectors = connectors.New(connectors.StoreWith(h.connSQL, func(id string) bool {
 		_, err := h.pluginSQL.GetPlugin(id)
@@ -135,151 +140,67 @@ func (h *Host) VisiblePages() []string {
 	return append(h.Plugins.VisiblePages(), h.Connectors.VisiblePages()...)
 }
 
-// ---------------------------------------------------------------- Tier 2 collections (kernel store)
+// ---------------------------------------------------------------- Tier 2 collections and blobs
 
-func (h *Host) purgeRecords(owner string) error {
-	stats, err := h.st.ListModuleCollectionStats(owner)
-	if err != nil {
-		return err
-	}
-	for _, c := range stats {
-		recs, err := h.st.QueryModuleRecords(owner, c.Collection, store.RecordQuery{Limit: 100000})
-		if err != nil {
-			return err
-		}
-		for _, rec := range recs {
-			_ = h.st.DeleteModuleRecord(owner, c.Collection, rec.RecordID)
-		}
-	}
-	return nil
-}
-
-// dataRoutes serve /db/{collection}[/{recordId}] on the kernel module_data store, owned by the
-// calling plugin or connector (permission "collections").
-func (h *Host) dataRoutes() []plugins.HostRoute {
+// DataRoutes serve a plugin's or connector's own structured collections and blobs, scoped to its ID
+// (module_id = plugin ID): /db/{collection}[/{recordId}] (GET/PUT/PATCH/DELETE) and
+// /blobs[/{sha}] (POST/GET/HEAD/DELETE), all behind the "collections" permission. Secrets need
+// "storage:secret" to be written or revealed. data() returns the records service (nil answers 503).
+func DataRoutes(data func() *moduledata.Service) []plugins.HostRoute {
 	rt := func(method, pattern string, hf http.HandlerFunc) plugins.HostRoute {
 		return plugins.HostRoute{Method: method, Pattern: pattern, Handler: hf, Perms: []string{plugins.PermCollections}}
 	}
-	return []plugins.HostRoute{
-		rt(http.MethodGet, "/db/{collection}", h.dbQuery),
-		rt(http.MethodGet, "/db/{collection}/{recordId}", h.dbGet),
-		rt(http.MethodPut, "/db/{collection}/{recordId}", h.dbPut),
-		rt(http.MethodDelete, "/db/{collection}/{recordId}", h.dbDelete),
-	}
-}
-
-func params(w http.ResponseWriter, r *http.Request, names ...string) ([]string, bool) {
-	out := make([]string, len(names))
-	for i, n := range names {
-		v, err := plugins.URLParam(r, n)
-		if err != nil || v == "" {
-			httpx.WriteErr(w, http.StatusBadRequest, errors.New("路径参数不合法"))
-			return nil, false
+	scope := func(r *http.Request) (moduledata.Scope, error) {
+		p := plugins.PluginFrom(r)
+		col, err := plugins.URLParam(r, "collection")
+		if err != nil {
+			return moduledata.Scope{}, err
 		}
-		out[i] = v
+		sc := moduledata.Scope{Owner: p.ID, Collection: col}
+		if id, err := plugins.URLParam(r, "recordId"); err == nil {
+			sc.RecordID = id
+		}
+		sc.WriteSecrets = p.HasPerm(plugins.PermStorageSecret)
+		sc.RevealSecrets = sc.WriteSecrets
+		return sc, nil
 	}
-	return out, true
-}
+	withData := func(fn func(svc *moduledata.Service, w http.ResponseWriter, r *http.Request)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			svc := data()
+			if svc == nil {
+				httpx.WriteErr(w, http.StatusServiceUnavailable, errors.New("结构化数据底座未就绪"))
+				return
+			}
+			fn(svc, w, r)
+		}
+	}
+	record := func(pick func(*moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc) http.HandlerFunc {
+		return withData(func(svc *moduledata.Service, w http.ResponseWriter, r *http.Request) {
+			pick(svc)(scope)(w, r)
+		})
+	}
+	sha := func(fn func(svc *moduledata.Service, w http.ResponseWriter, r *http.Request, sha string)) http.HandlerFunc {
+		return withData(func(svc *moduledata.Service, w http.ResponseWriter, r *http.Request) {
+			v, err := plugins.URLParam(r, "sha")
+			if err != nil {
+				httpx.WriteErr(w, http.StatusBadRequest, err)
+				return
+			}
+			fn(svc, w, r, v)
+		})
+	}
+	return []plugins.HostRoute{
+		rt(http.MethodGet, "/db/{collection}", record(func(s *moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc { return s.RecordQuery })),
+		rt(http.MethodGet, "/db/{collection}/{recordId}", record(func(s *moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc { return s.RecordGet })),
+		rt(http.MethodPut, "/db/{collection}/{recordId}", record(func(s *moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc { return s.RecordPut })),
+		rt(http.MethodPatch, "/db/{collection}/{recordId}", record(func(s *moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc { return s.RecordPatch })),
+		rt(http.MethodDelete, "/db/{collection}/{recordId}", record(func(s *moduledata.Service) func(moduledata.ScopeFunc) http.HandlerFunc { return s.RecordDelete })),
 
-func (h *Host) dbQuery(w http.ResponseWriter, r *http.Request) {
-	p := plugins.PluginFrom(r)
-	ps, ok := params(w, r, "collection")
-	if !ok {
-		return
+		rt(http.MethodPost, "/blobs", withData(func(svc *moduledata.Service, w http.ResponseWriter, r *http.Request) {
+			svc.BlobUpload(w, r, plugins.PluginFrom(r).ID)
+		})),
+		rt(http.MethodGet, "/blobs/{sha}", sha(func(s *moduledata.Service, w http.ResponseWriter, r *http.Request, v string) { s.BlobGet(w, r, v) })),
+		rt(http.MethodHead, "/blobs/{sha}", sha(func(s *moduledata.Service, w http.ResponseWriter, r *http.Request, v string) { s.BlobHead(w, r, v) })),
+		rt(http.MethodDelete, "/blobs/{sha}", sha(func(s *moduledata.Service, w http.ResponseWriter, r *http.Request, v string) { s.BlobDelete(w, r, v) })),
 	}
-	q := r.URL.Query()
-	items, err := h.st.QueryModuleRecords(p.ID, ps[0], store.RecordQuery{
-		IdxStr1: q.Get("idx_str_1"), IdxStr2: q.Get("idx_str_2"), Search: q.Get("q"), OrderBy: q.Get("order_by"),
-	})
-	if err != nil {
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if items == nil {
-		items = []store.ModuleRecord{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "records": items, "total": len(items)})
-}
-
-func (h *Host) dbGet(w http.ResponseWriter, r *http.Request) {
-	p := plugins.PluginFrom(r)
-	ps, ok := params(w, r, "collection", "recordId")
-	if !ok {
-		return
-	}
-	rec, err := h.st.GetModuleRecord(p.ID, ps[0], ps[1])
-	if errors.Is(err, store.ErrNotFound) {
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": false, "record": nil})
-		return
-	}
-	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": true, "record": rec})
-}
-
-func (h *Host) dbPut(w http.ResponseWriter, r *http.Request) {
-	p := plugins.PluginFrom(r)
-	ps, ok := params(w, r, "collection", "recordId")
-	if !ok {
-		return
-	}
-	var in struct {
-		Data       map[string]any    `json:"data"`
-		Body       map[string]any    `json:"body"`
-		Secrets    map[string]string `json:"secrets,omitempty"`
-		IdxStr1    string            `json:"idx_str_1,omitempty"`
-		IdxStr2    string            `json:"idx_str_2,omitempty"`
-		IdxNum1    float64           `json:"idx_num_1,omitempty"`
-		SearchText string            `json:"search_text,omitempty"`
-		LocalOnly  bool              `json:"local_only,omitempty"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, store.MaxRecordBytes+4096)).Decode(&in); err != nil {
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if len(in.Secrets) > 0 && !p.HasPerm(plugins.PermStorageSecret) {
-		httpx.WriteErr(w, http.StatusForbidden, errors.New("插件未获得 storage:secret 权限，不能保存加密字段"))
-		return
-	}
-	body := in.Data
-	if body == nil {
-		body = in.Body
-	}
-	rec := store.ModuleRecord{
-		ModuleID: p.ID, Collection: ps[0], RecordID: ps[1], Body: body, Secrets: in.Secrets,
-		IdxStr1: in.IdxStr1, IdxStr2: in.IdxStr2, IdxNum1: in.IdxNum1, SearchText: in.SearchText, LocalOnly: in.LocalOnly,
-	}
-	if err := h.st.UpsertModuleRecord(rec, ""); err != nil {
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	}
-	saved, _ := h.st.GetModuleRecord(p.ID, ps[0], ps[1])
-	h.notify(r, p.ID, ps[0]+"/"+ps[1])
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "record": saved})
-}
-
-func (h *Host) dbDelete(w http.ResponseWriter, r *http.Request) {
-	p := plugins.PluginFrom(r)
-	ps, ok := params(w, r, "collection", "recordId")
-	if !ok {
-		return
-	}
-	if err := h.st.DeleteModuleRecord(p.ID, ps[0], ps[1]); err != nil && !errors.Is(err, store.ErrNotFound) {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	h.notify(r, p.ID, ps[0]+"/"+ps[1])
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
-}
-
-func (h *Host) notify(r *http.Request, owner, key string) {
-	if h.Plugins.Events == nil {
-		return
-	}
-	h.Plugins.Events.Publish(events.Event{
-		Type: events.TypeModuleDataChanged, Source: h.ID(), Summary: "更新结构化集合 " + owner,
-		Payload: events.PluginChange{ID: owner, Keys: []string{key}, Source: "local", Origin: r.Header.Get("X-Dashbord-Tab")},
-	})
 }

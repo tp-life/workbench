@@ -127,10 +127,10 @@ func TestStarterAppTwoDeviceSync(t *testing.T) {
 	// A creates a bookmark and a structured record (pomodoro session); B pulls both.
 	var item bookmarks.Item
 	a.do(t, http.MethodPost, "/api/bookmarks/", map[string]any{"title": "Kernel sync", "url": "https://example.com"}, &item)
-	if err := a.app.Store().UpsertModuleRecord(store.ModuleRecord{
-		ModuleID: "pomodoro", Collection: "sessions", RecordID: "s1",
-		Body: map[string]any{"minutes": 25, "label": "write tests"},
-	}, ""); err != nil {
+	if _, err := a.app.Store().PutModuleRecord(store.ModuleRecordInput{
+		ModuleID: "pomodoro", Collection: "sessions", ID: "s1",
+		Data: json.RawMessage(`{"minutes":25,"label":"write tests"}`),
+	}, false); err != nil {
 		t.Fatal(err)
 	}
 	if rep := a.sync(t); rep.Modules["bookmarks"].Pushed != 1 || rep.Modules[syncer.RecordsModule].Pushed != 1 {
@@ -141,8 +141,8 @@ func TestStarterAppTwoDeviceSync(t *testing.T) {
 	if len(got) != 1 || got[0].UID != item.UID || got[0].Title != "Kernel sync" {
 		t.Fatalf("B bookmarks = %+v", got)
 	}
-	rec, err := b.app.Store().GetModuleRecord("pomodoro", "sessions", "s1")
-	if err != nil || rec.Body["label"] != "write tests" {
+	rec, err := b.app.Store().GetModuleRecord("pomodoro", "sessions", "s1", false)
+	if err != nil || recordDoc(rec)["label"] != "write tests" {
 		t.Fatalf("B record = %+v err=%v", rec, err)
 	}
 
@@ -155,16 +155,16 @@ func TestStarterAppTwoDeviceSync(t *testing.T) {
 	}
 
 	// Offline edits to different fields of the same record merge; B stars the bookmark.
-	if err := a.app.Store().UpsertModuleRecord(store.ModuleRecord{
-		ModuleID: "pomodoro", Collection: "sessions", RecordID: "s1",
-		Body: map[string]any{"minutes": 50, "label": "write tests"},
-	}, ""); err != nil {
+	if _, err := a.app.Store().PutModuleRecord(store.ModuleRecordInput{
+		ModuleID: "pomodoro", Collection: "sessions", ID: "s1",
+		Data: json.RawMessage(`{"minutes":50,"label":"write tests"}`),
+	}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.app.Store().UpsertModuleRecord(store.ModuleRecord{
-		ModuleID: "pomodoro", Collection: "sessions", RecordID: "s1",
-		Body: map[string]any{"minutes": 25, "label": "review"},
-	}, ""); err != nil {
+	if _, err := b.app.Store().PutModuleRecord(store.ModuleRecordInput{
+		ModuleID: "pomodoro", Collection: "sessions", ID: "s1",
+		Data: json.RawMessage(`{"minutes":25,"label":"review"}`),
+	}, false); err != nil {
 		t.Fatal(err)
 	}
 	b.do(t, http.MethodPatch, "/api/bookmarks/"+itoa(got[0].ID)+"/star", nil, nil)
@@ -172,8 +172,8 @@ func TestStarterAppTwoDeviceSync(t *testing.T) {
 	b.sync(t)
 	a.sync(t)
 	for _, d := range []*device{a, b} {
-		r, err := d.app.Store().GetModuleRecord("pomodoro", "sessions", "s1")
-		if err != nil || toInt(r.Body["minutes"]) != 50 || r.Body["label"] != "review" {
+		r, err := d.app.Store().GetModuleRecord("pomodoro", "sessions", "s1", false)
+		if err != nil || toInt(recordDoc(r)["minutes"]) != 50 || recordDoc(r)["label"] != "review" {
 			t.Fatalf("merged record = %+v err=%v", r, err)
 		}
 	}
@@ -210,4 +210,12 @@ func toInt(v any) int {
 		return int(n)
 	}
 	return -1
+}
+
+func recordDoc(r *store.ModuleRecord) map[string]any {
+	doc := map[string]any{}
+	if r != nil {
+		_ = json.Unmarshal(r.Data, &doc)
+	}
+	return doc
 }
