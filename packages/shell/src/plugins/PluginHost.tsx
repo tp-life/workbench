@@ -159,6 +159,12 @@ function PluginPage({ plugin: p, active }: { plugin: PluginInfo; active: boolean
       console.error(`[plugin ${p.id}] setPageNav onSelect`, e)
     }
   }, [active, urlTab, p.id, !!nav])
+  // A shell that switches modules without touching the URL (sidebar, ⌘K, a widget's link handled
+  // in-app) leaves the previous module's hash behind: claim it, so a reload or a copied link lands
+  // back on this page instead of the module it came from.
+  useEffect(() => {
+    if (active && readHash().module !== p.id) writeHash(p.id, navRef.current?.active || '')
+  }, [active, p.id])
   useEffect(() => {
     if (active && nav?.active && readHash().module === p.id && readHash().tab !== nav.active) writeHash(p.id, nav.active)
   }, [active, nav?.active, p.id])
