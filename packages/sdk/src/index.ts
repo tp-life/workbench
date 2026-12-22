@@ -239,45 +239,66 @@ export interface SlotRegistryClient {
 
 // ---------------- Tier 2 Structured Sync Collection & Content-Addressed Blobs ----------------
 
+/**
+ * One structured record of a module's collection (module_records). The same shape is returned by
+ * ctx.collection(), the plugin ctx.db.collection() and the Settings Center data explorer.
+ */
 export interface CollectionRecord<T = Record<string, any>> {
+  id: string
   module_id: string
   collection: string
-  record_id: string
-  body: T
+  data: T
+  /** Names of the record's sealed secrets (module UIs can write secrets but never read them back). */
+  secrets_set?: string[]
   idx_str_1?: string
   idx_str_2?: string
   idx_num_1?: number
   search_text?: string
   local_only?: boolean
+  field_hlcs?: Record<string, string>
+  created_at: string
   updated_at: string
+}
+
+export interface CollectionWriteOptions {
+  idxStr1?: string
+  idxStr2?: string
+  idxNum1?: number
+  searchText?: string
+  /** Sealed, write-only values; synced only with the sync_credentials switch on. */
+  secrets?: Record<string, string>
 }
 
 export interface CollectionClient<T = Record<string, any>> {
   list(filter?: {
     idxStr1?: string
     idxStr2?: string
+    num1Min?: number
+    num1Max?: number
     q?: string
-    orderBy?: 'updated_desc' | 'idx_num_desc' | 'idx_num_asc'
-  }): Promise<CollectionRecord<T>[]>
+    orderBy?: 'updated_desc' | 'updated_asc' | 'created_desc' | 'num1_desc' | 'num1_asc' | 'id_asc'
+    limit?: number
+    offset?: number
+  }): Promise<{ items: CollectionRecord<T>[]; total: number }>
   get(recordId: string): Promise<CollectionRecord<T> | null>
-  put(
+  /** Creates or replaces the record. localOnly keeps it on this device (never synced). */
+  put(recordId: string, data: T, opts?: CollectionWriteOptions & { localOnly?: boolean }): Promise<CollectionRecord<T>>
+  /** Merges top-level fields (null deletes a field); only changed fields advance their sync clocks. */
+  patch(
     recordId: string,
-    body: T,
-    opts?: {
-      idxStr1?: string
-      idxStr2?: string
-      idxNum1?: number
-      searchText?: string
-      localOnly?: boolean
-    },
-  ): Promise<void>
-  remove(recordId: string): Promise<void>
+    partial: Partial<T>,
+    opts?: CollectionWriteOptions & { clearSecrets?: string[] },
+  ): Promise<CollectionRecord<T>>
+  remove(recordId: string): Promise<boolean>
 }
 
 export interface BlobUploadResult {
   sha256: string
+  module_id: string
+  size: number
   mime: string
-  size_bytes: number
+  /** Whether a sealed copy reached the sync bucket. */
+  synced: boolean
   url: string
 }
 

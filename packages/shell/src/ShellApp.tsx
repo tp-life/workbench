@@ -35,6 +35,7 @@ import type {
   BrokerTopologySnapshot,
   CleanupFn,
   CollectionClient,
+  CollectionRecord,
   CommandSpec,
   LiveEventClient,
   RouteTarget,
@@ -190,29 +191,32 @@ async function jsonFetch<T = any>(path: string, init?: RequestInit): Promise<T> 
 
 function createCollectionClient<T = Record<string, any>>(moduleId: string, collection: string): CollectionClient<T> {
   const base = `/api/collections/v1/${encodeURIComponent(moduleId)}/${encodeURIComponent(collection)}`
+  const recordURL = (id: string) => `${base}/${encodeURIComponent(id)}`
   return {
     async list(filter) {
       const qs = new URLSearchParams()
       if (filter?.idxStr1) qs.set('idx_str_1', filter.idxStr1)
       if (filter?.idxStr2) qs.set('idx_str_2', filter.idxStr2)
+      if (filter?.num1Min !== undefined) qs.set('num_1_min', String(filter.num1Min))
+      if (filter?.num1Max !== undefined) qs.set('num_1_max', String(filter.num1Max))
       if (filter?.q) qs.set('q', filter.q)
       if (filter?.orderBy) qs.set('order_by', filter.orderBy)
+      if (filter?.limit !== undefined) qs.set('limit', String(filter.limit))
+      if (filter?.offset !== undefined) qs.set('offset', String(filter.offset))
       const q = qs.toString()
-      const res = await jsonFetch<{ records: any[] }>(`${base}${q ? `?${q}` : ''}`)
-      return res.records || []
+      const res = await jsonFetch<{ items: CollectionRecord<T>[]; total: number }>(`${base}${q ? `?${q}` : ''}`)
+      return { items: res.items || [], total: res.total || 0 }
     },
     async get(recordId) {
-      try {
-        return await jsonFetch<any>(`${base}/${encodeURIComponent(recordId)}`)
-      } catch {
-        return null
-      }
+      const res = await jsonFetch<{ exists: boolean; record: CollectionRecord<T> | null }>(recordURL(recordId))
+      return res.exists ? res.record : null
     },
-    async put(recordId, body, opts) {
-      await jsonFetch(`${base}/${encodeURIComponent(recordId)}`, {
+    async put(recordId, data, opts) {
+      const res = await jsonFetch<{ record: CollectionRecord<T> }>(recordURL(recordId), {
         method: 'PUT',
         body: JSON.stringify({
-          body,
+          data,
+          secrets: opts?.secrets,
           idx_str_1: opts?.idxStr1 || '',
           idx_str_2: opts?.idxStr2 || '',
           idx_num_1: opts?.idxNum1 || 0,
@@ -220,15 +224,33 @@ function createCollectionClient<T = Record<string, any>>(moduleId: string, colle
           local_only: Boolean(opts?.localOnly),
         }),
       })
+      return res.record
+    },
+    async patch(recordId, partial, opts) {
+      const res = await jsonFetch<{ record: CollectionRecord<T> }>(recordURL(recordId), {
+        method: 'PATCH',
+        body: JSON.stringify({
+          patch: partial,
+          secrets: opts?.secrets,
+          clear_secrets: opts?.clearSecrets,
+          idx_str_1: opts?.idxStr1,
+          idx_str_2: opts?.idxStr2,
+          idx_num_1: opts?.idxNum1,
+          search_text: opts?.searchText,
+        }),
+      })
+      return res.record
     },
     async remove(recordId) {
-      await jsonFetch(`${base}/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+      const res = await jsonFetch<{ deleted: boolean }>(recordURL(recordId), { method: 'DELETE' })
+      return Boolean(res.deleted)
     },
   }
 }
 
 function createBlobClient(moduleId: string): BlobStoreClient {
   const base = `/api/blobs/v1/${encodeURIComponent(moduleId)}`
+  const url = (sha256: string) => `${base}/${encodeURIComponent(sha256)}`
   return {
     async put(data, mimeType) {
       const bodyPayload: BodyInit =
@@ -241,6 +263,7 @@ function createBlobClient(moduleId: string): BlobStoreClient {
             : data
       const resp = await fetch(base, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': mimeType || (data instanceof Blob && data.type ? data.type : 'application/octet-stream'),
         },
@@ -250,11 +273,17 @@ function createBlobClient(moduleId: string): BlobStoreClient {
       if (!resp.ok) {
         throw new Error(out.error || `Blob upload HTTP ${resp.status}`)
       }
-      return out
+      const blob = out.blob || {}
+      return {
+        sha256: blob.sha256,
+        module_id: blob.module_id,
+        size: blob.size,
+        mime: blob.mime,
+        synced: Boolean(blob.synced),
+        url: url(blob.sha256),
+      }
     },
-    url(sha256) {
-      return `${base}/${encodeURIComponent(sha256)}`
-    },
+    url,
   }
 }
 
