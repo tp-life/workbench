@@ -242,10 +242,12 @@ export interface AISettingsPaneProps {
   voicePreview?: AIVoicePreviewer
   /** Who shares these settings, e.g. "阅读、笔记与插件共用". */
   usedBy?: string
+  /** Host wording for the optional speech sections (what transcription and voices are used for). */
+  labels?: { asrHint?: string; ttsTitle?: string; ttsHint?: string }
 }
 
 /** Shared AI model settings pane for the kernel /api/ai/* service. */
-export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, onSaved, proxy, voicePreview: previewVoice, usedBy }: AISettingsPaneProps) {
+export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, onSaved, proxy, voicePreview: previewVoice, usedBy, labels }: AISettingsPaneProps) {
   const emitSettingsChanged = (_id: string) => onSaved?.()
   const confirm = (o: { title: string; description?: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void | Promise<void> }) => {
     const ask = confirmFn ? confirmFn(o) : Promise.resolve(window.confirm(o.description ? `${o.title}\n\n${o.description}` : o.title))
@@ -418,7 +420,7 @@ export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, o
         <summary className="cursor-pointer list-none text-[13px] font-medium text-ink">
           语音转写（可选）
           <span className="ml-2 text-[12px] font-normal text-muted">
-            {s.asr_base_url ? `已配置 · ${s.asr_model || 'whisper-1'}` : '音视频没有字幕时，用 Whisper 等模型生成带时间轴的文字稿'}
+            {s.asr_base_url ? `已配置 · ${s.asr_model || 'whisper-1'}` : labels?.asrHint || '音视频没有字幕时，用 Whisper 等模型生成带时间轴的文字稿'}
           </span>
         </summary>
         <div className="mt-3 space-y-3">
@@ -483,9 +485,9 @@ export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, o
 
       <details className="group rounded-lg border border-hairline-soft bg-canvas px-3.5 py-2.5" open={Boolean(s.tts_base_url)}>
         <summary className="cursor-pointer list-none text-[13px] font-medium text-ink">
-          朗读声音（可选）
+          {labels?.ttsTitle || '朗读声音（可选）'}
           <span className="ml-2 text-[12px] font-normal text-muted">
-            {s.tts_base_url ? `已配置 · ${s.tts_model || ''} · ${(s.tts_voice || '').split(':').pop()}` : '朗读用的真人感声音；不配置时使用浏览器自带的声音'}
+            {s.tts_base_url ? `已配置 · ${s.tts_model || ''} · ${(s.tts_voice || '').split(':').pop()}` : labels?.ttsHint || '朗读用的真人感声音；不配置时使用浏览器自带的声音'}
           </span>
         </summary>
         <div className="mt-3 space-y-3">

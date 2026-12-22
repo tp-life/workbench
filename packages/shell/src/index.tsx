@@ -1,3 +1,4 @@
+import { lazy } from 'react'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import '@workbench/ui/styles.css'
@@ -53,6 +54,8 @@ export { kernelBrokerPort } from './plugins/brokerPort'
 export { PluginPages, PluginRuntimeBridge, RightDockHost, setRightDockMode } from './plugins/PluginHost'
 export { PluginWidget } from './plugins/PluginWidget'
 export { PluginMount } from './plugins/PluginMount'
+/** The plugin management panel as a lazy component (its own chunk; render it inside <Suspense>). */
+export const PluginsPanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/PluginsPanel').then((m) => ({ default: m.PluginsPanel })))
 export { ExtensionsPane, ExtensionHomeWidget, isExtensionBlock } from './plugins/kernelBridge'
 export {
   usePlugins,
@@ -63,13 +66,28 @@ export {
   pagePlugins,
   extKey,
   isConnector,
+  putConnector,
   type MountFn,
   type PluginRuntime,
   type PluginsState,
 } from './plugins/store'
 export { ensurePluginActivated, restartPlugin, currentTheme, assetURL, openConnectorsEvent } from './plugins/runtime'
 export { pluginIcon } from './plugins/icons'
-export type { PluginInfo, DynamicConnectorInfo, MountProps } from './plugins/types'
+export { addSnapshotRefresher, refreshPluginSnapshots } from './plugins/snapshots'
+export { SnapshotCard, decodeSnapshot, encodeSnapshot } from './plugins/SnapshotCard'
+export type {
+  PluginInfo,
+  DynamicConnectorInfo,
+  MountProps,
+  SettingField,
+  ConnectorInstallHints,
+  ConnectorInstallMethod,
+  ConnectorServiceRefInfo,
+  ConnectorServiceSpec,
+  NoteRefHandler,
+  NoteRefItem,
+  NoteSnapshotPayload,
+} from './plugins/types'
 
 export { isMac, modKey } from './platform'
 
