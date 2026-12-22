@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -91,6 +92,9 @@ type Server struct {
 	// NoRecords drops the kernel structured records API (/collections/v1/*) for hosts that keep their
 	// own records storage (set Blobs to nil as well).
 	NoRecords bool
+	// NoSettings leaves out the kernel's /settings and /modules/{id}/toggle routes: the host keeps its
+	// own settings, and module enablement comes from the feature registry alone.
+	NoSettings bool
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
@@ -171,7 +175,7 @@ func (s *Server) Router() http.Handler {
 		r.Post("/api/auth/login", s.handleAuthLogin)
 		r.Post("/api/auth/logout", s.handleAuthLogout)
 	}
-	if s.Extensions == nil {
+	if s.Extensions == nil && !s.servesEmbedSDK() {
 		// The connector host serves the embed SDK itself (MountRoot).
 		r.Get(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
 		r.Head(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
@@ -180,11 +184,13 @@ func (s *Server) Router() http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(s.authMiddleware)
-		if s.Idempotency != nil {
-			r.Use(NewIdempotencyMiddleware(s.Idempotency))
-		}
+		// Host middleware (the capability gate) runs before idempotency, so a refused request is
+		// never recorded as the response to replay.
 		for _, mw := range s.APIMiddleware {
 			r.Use(mw)
+		}
+		if s.Idempotency != nil {
+			r.Use(NewIdempotencyMiddleware(s.Idempotency))
 		}
 		if s.Auth != nil {
 			s.Auth.Mount(r)
@@ -201,9 +207,11 @@ func (s *Server) Router() http.Handler {
 
 		r.Get("/host", s.handleHostInfo)
 		r.Get("/modules", s.handleListModules)
-		r.Put("/modules/{id}/toggle", s.handleToggleModule)
-		r.Get("/settings", s.handleGetSettings)
-		r.Put("/settings", s.handleSaveSettings)
+		if !s.NoSettings {
+			r.Put("/modules/{id}/toggle", s.handleToggleModule)
+			r.Get("/settings", s.handleGetSettings)
+			r.Put("/settings", s.handleSaveSettings)
+		}
 		if s.Activity != nil {
 			s.Activity.Mount(r)
 		} else {
@@ -271,11 +279,22 @@ func (s *Server) Router() http.Handler {
 	return r
 }
 
+// servesEmbedSDK reports whether a registered module (a host-built connectors module) serves the
+// embed SDK itself.
+func (s *Server) servesEmbedSDK() bool {
+	for _, m := range s.Modules {
+		if _, ok := m.(*connectors.Module); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) moduleGate(moduleID string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !s.IsModuleEnabled(moduleID) {
-				httpx.WriteErr(w, http.StatusConflict, module.ErrModuleDisabled)
+				httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": module.ErrModuleDisabled.Error(), "module": moduleID})
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -905,7 +924,9 @@ func (s *Server) handleDeleteRecord(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) Close() {
 	for _, m := range s.Modules {
-		_ = m.Close()
+		if err := m.Close(); err != nil {
+			log.Printf("close module %s: %v", m.ID(), err)
+		}
 	}
 	if s.Extensions != nil {
 		_ = s.Extensions.Close()

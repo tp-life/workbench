@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/tp-life/workbench/activity"
+	"github.com/tp-life/workbench/apitokens"
 	"github.com/tp-life/workbench/crypto"
 	"github.com/tp-life/workbench/events"
 	"github.com/tp-life/workbench/module"
@@ -128,5 +130,80 @@ func TestAppOnHostOwnedServices(t *testing.T) {
 	_ = app.Close()
 	if _, _, err := st.GetSetting("x"); err != nil {
 		t.Fatalf("host store closed by App.Close: %v", err)
+	}
+}
+
+// lifeMod records lifecycle calls and declares a migration the host owns.
+type lifeMod struct{ started, closed *int }
+
+func (lifeMod) ID() string { return "lifemod" }
+func (m lifeMod) Close() error {
+	*m.closed++
+	return nil
+}
+func (lifeMod) Mount(r chi.Router) {
+	r.Get("/lifemod/ping", func(w http.ResponseWriter, _ *http.Request) {})
+}
+func (m lifeMod) Start() { *m.started++ }
+func (m lifeMod) Stop()  {}
+func (lifeMod) Migrations() []module.Migration {
+	return []module.Migration{{Version: 1, UpSQL: `CREATE TABLE lifemod_items (id TEXT PRIMARY KEY)`}}
+}
+
+func TestAppHostOwnedLifecycleSchemaAndBrand(t *testing.T) {
+	dir := t.TempDir()
+	cip, _ := crypto.LoadOrCreate(filepath.Join(dir, "host.key"))
+	st, err := store.Open(filepath.Join(dir, "host.db"), cip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	t.Setenv("HOSTB_ADDR", "127.0.0.1:1") // the host's own resolution wins
+	bus := events.New()
+	hub := activity.New(activity.NewSQLStore(st.DB()), bus)
+	tokens := apitokens.New(st.DB())
+	tokens.Prefix = "hb_"
+	var started, closed int
+	app, err := New(BrandConfig{AppID: "hostb", DefaultDataDir: dir},
+		WithExistingStore(st), WithBus(bus), WithActivityHub(hub), WithTokenService(tokens),
+		WithHostLifecycle(), WithHostSchema(), WithoutKernelSettings(), WithoutExtensions(), WithoutSync(),
+		WithStartupLogger(func(string) {}),
+		WithBrandOverrides(func(rb *ResolvedBrand) {
+			rb.ListenAddr, rb.Profile, rb.AllowExec = "127.0.0.1:9733", ProfileServer, true
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Register(lifeMod{&started, &closed}); err != nil {
+		t.Fatal(err)
+	}
+	if b := app.Brand(); b.ListenAddr != "127.0.0.1:9733" || !b.IsServer() || !b.AllowExec {
+		t.Fatalf("brand overrides not applied: %+v", b)
+	}
+	if app.Tokens() != tokens {
+		t.Fatal("injected token service not used")
+	}
+	var n int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'lifemod_items'`).Scan(&n)
+	if n != 0 {
+		t.Fatal("WithHostSchema: Register must not run module migrations")
+	}
+	h := app.BuildHandler()
+	for _, p := range []string{"/api/settings", "/api/modules/lifemod/toggle"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9733"+p, nil)
+		req.RemoteAddr = "127.0.0.1:5000"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status %d, want it absent", p, rec.Code)
+		}
+	}
+	if started != 0 {
+		t.Fatalf("WithHostLifecycle: module started %d times by the App", started)
+	}
+	_ = app.Close()
+	_ = app.Close()
+	if closed != 1 {
+		t.Fatalf("module closed %d times, want once (Close is idempotent)", closed)
 	}
 }

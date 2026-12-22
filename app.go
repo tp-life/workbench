@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/tp-life/workbench/activity"
@@ -41,6 +42,7 @@ type options struct {
 	bus           *events.Bus
 	caps          *features.Capabilities
 	activityStore activity.Store
+	activityHub   *activity.Hub
 	aiService     *ai.Service
 	featureReg    *features.Registry
 	brokerSvc     *broker.Broker
@@ -49,6 +51,12 @@ type options struct {
 	healthExt     func(map[string]any)
 	idempotency   core.IdempotencyStore
 	noRecords     bool
+	tokenSvc      *apitokens.Service
+	hostLifecycle bool
+	hostSchema    bool
+	noSettings    bool
+	brandOverride func(*ResolvedBrand)
+	startupLog    func(setupToken string)
 	beforeMigrate func(moduleID string, db *sql.DB) error
 	noSync        bool
 	syncMeta      []syncer.ModuleMeta
@@ -158,6 +166,12 @@ func WithActivityStore(st activity.Store) Option {
 	return func(o *options) { o.activityStore = st }
 }
 
+// WithActivityHub uses the host's activity hub (built over the same bus); WithActivitySetup and
+// WithActivityStore are then ignored.
+func WithActivityHub(h *activity.Hub) Option {
+	return func(o *options) { o.activityHub = h }
+}
+
 // WithAIService uses the host's AI service (e.g. over its own settings storage); the App registers
 // it as a module and App.AI() returns it.
 func WithAIService(svc *ai.Service) Option {
@@ -203,6 +217,41 @@ func WithoutKernelRecords() Option {
 	return func(o *options) { o.noRecords = true }
 }
 
+// WithTokenService uses the host's scoped API token service (its routes, prefix and self info).
+func WithTokenService(svc *apitokens.Service) Option {
+	return func(o *options) { o.tokenSvc = svc }
+}
+
+// WithHostLifecycle leaves starting and stopping module lifecycles (module.Lifecycle, feature
+// bindings, the activity hub) to the host: Run then starts nothing but the HTTP server and sync.
+func WithHostLifecycle() Option {
+	return func(o *options) { o.hostLifecycle = true }
+}
+
+// WithBrandOverrides adjusts the resolved brand after the environment is read, for a host that
+// resolves its own configuration (listen address, data directory, profile, exec switch).
+func WithBrandOverrides(fn func(*ResolvedBrand)) Option {
+	return func(o *options) { o.brandOverride = fn }
+}
+
+// WithoutKernelSettings leaves out the kernel's /api/settings (module_settings) and
+// /api/modules/{id}/toggle routes, for a host with its own settings and feature switches.
+func WithoutKernelSettings() Option {
+	return func(o *options) { o.noSettings = true }
+}
+
+// WithHostSchema leaves module table migrations to the host (one that migrates its modules as part
+// of its own schema): Register then skips module.Migrator.
+func WithHostSchema() Option {
+	return func(o *options) { o.hostSchema = true }
+}
+
+// WithStartupLogger replaces Run's startup log lines; it receives the one-time setup token ("" when
+// none is needed).
+func WithStartupLogger(fn func(setupToken string)) Option {
+	return func(o *options) { o.startupLog = fn }
+}
+
 // WithWorkspace replaces the default home engine (workspace.Engine) with the host's own module
 // serving /api/workspace/*, typically a workspace.Home with an explicit catalog. The factory runs
 // once when the handler is built, after Register, so it can read App.Extensions(), Features(), etc.
@@ -216,6 +265,7 @@ func WithExtraHomeBlocks(blocks ...module.HomeBlockSpec) Option {
 
 // App is an assembled, isolated Workbench Host Kernel instance ready to register modules and serve HTTP.
 type App struct {
+	closeOnce    sync.Once
 	brand        *ResolvedBrand
 	dirLock      *datadir.Lock
 	cipher       *crypto.Cipher
@@ -249,6 +299,9 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.brandOverride != nil {
+		o.brandOverride(resolved)
+	}
 
 	var (
 		lock *datadir.Lock
@@ -272,10 +325,13 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	if o.activityStore != nil {
 		actStore = o.activityStore
 	}
-	hub := activity.New(actStore, bus)
-	hub.Decorate = activity.EventFields
-	if o.activitySetup != nil {
-		o.activitySetup(hub)
+	hub := o.activityHub
+	if hub == nil {
+		hub = activity.New(actStore, bus)
+		hub.Decorate = activity.EventFields
+		if o.activitySetup != nil {
+			o.activitySetup(hub)
+		}
 	}
 
 	app := &App{
@@ -287,8 +343,12 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 		activity: hub,
 		opts:     o,
 	}
-	app.tokens = apitokens.New(st.DB())
-	app.tokens.Prefix = o.tokenPrefix
+	if o.tokenSvc != nil {
+		app.tokens = o.tokenSvc
+	} else {
+		app.tokens = apitokens.New(st.DB())
+		app.tokens.Prefix = o.tokenPrefix
+	}
 	if err := app.tokens.Migrate(); err != nil {
 		_ = app.Close()
 		return nil, fmt.Errorf("migrate api tokens: %w", err)
@@ -430,7 +490,7 @@ func (a *App) Sync() *syncer.Engine { a.BuildHandler(); return a.sync }
 // migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.
 func (a *App) Register(mods ...module.Module) error {
 	for _, m := range mods {
-		if mig, ok := m.(module.Migrator); ok {
+		if mig, ok := m.(module.Migrator); ok && !a.opts.hostSchema {
 			if err := a.store.MigrateModule(m.ID(), mig.Migrations()); err != nil {
 				return err
 			}
@@ -509,6 +569,7 @@ func (a *App) BuildHandler() http.Handler {
 		if a.opts.idempotency != nil {
 			srv.Idempotency = a.opts.idempotency
 		}
+		srv.NoSettings = a.opts.noSettings
 		if a.opts.noRecords {
 			srv.NoRecords, srv.Blobs = true, nil
 		}
@@ -520,7 +581,7 @@ func (a *App) BuildHandler() http.Handler {
 			if cp, ok := m.(CapRuleProvider); ok {
 				rules = append(rules, cp.CapabilityRules()...)
 			}
-			if lc, ok := m.(module.Lifecycle); ok && a.features.Has(m.ID()) {
+			if lc, ok := m.(module.Lifecycle); ok && !a.opts.hostLifecycle && a.features.Has(m.ID()) {
 				a.features.Bind(m.ID(), lc)
 			}
 		}
@@ -535,15 +596,16 @@ func (a *App) Run(ctx context.Context) error {
 	defer a.Close()
 
 	handler := a.BuildHandler()
-	for _, m := range a.mods {
-		if a.server.IsModuleEnabled(m.ID()) {
-			if lc, ok := m.(module.Lifecycle); ok {
-				lc.Start()
+	if !a.opts.hostLifecycle {
+		for _, m := range a.mods {
+			if a.server.IsModuleEnabled(m.ID()) {
+				if lc, ok := m.(module.Lifecycle); ok {
+					lc.Start()
+				}
 			}
 		}
+		a.activity.Start()
 	}
-
-	a.activity.Start()
 	if a.ext != nil {
 		a.ext.Start()
 	}
@@ -551,8 +613,9 @@ func (a *App) Run(ctx context.Context) error {
 		a.sync.Start()
 	}
 
-	if tok := a.server.PrepareSetup(); tok != "" {
-		log.Printf("[%s] 尚未设置访问口令，首次登录请使用一次性初始化令牌：%s", a.brand.AppName, tok)
+	setupTok := a.server.PrepareSetup()
+	if a.opts.startupLog == nil && setupTok != "" {
+		log.Printf("[%s] 尚未设置访问口令，首次登录请使用一次性初始化令牌：%s", a.brand.AppName, setupTok)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -579,8 +642,12 @@ func (a *App) Run(ctx context.Context) error {
 		_ = httpServer.Shutdown(shutCtx)
 	}()
 
-	log.Printf("%s (%s) %s 已启动 -> http://%s (数据目录: %s, 运行画像: %s)",
-		a.brand.AppName, a.brand.AppID, a.brand.Version, a.brand.ListenAddr, a.brand.DataDir, a.brand.Profile)
+	if a.opts.startupLog != nil {
+		a.opts.startupLog(setupTok)
+	} else {
+		log.Printf("%s (%s) %s 已启动 -> http://%s (数据目录: %s, 运行画像: %s)",
+			a.brand.AppName, a.brand.AppID, a.brand.Version, a.brand.ListenAddr, a.brand.DataDir, a.brand.Profile)
+	}
 
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -590,6 +657,12 @@ func (a *App) Run(ctx context.Context) error {
 
 // Close releases all module resources, closes the SSE bus and SQLite DB, and unlocks the data directory.
 func (a *App) Close() error {
+	var err error
+	a.closeOnce.Do(func() { err = a.close() })
+	return err
+}
+
+func (a *App) close() error {
 	if a.server != nil {
 		a.server.Close()
 	}
