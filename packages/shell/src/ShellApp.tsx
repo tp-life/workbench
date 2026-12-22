@@ -49,6 +49,7 @@ import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
 import { SyncSettingsPane } from './SyncSettingsPane'
+import { AISettingsPane } from './AISettingsPane'
 import { applyThemeToDom } from './theme'
 
 interface BackendSettingField {
@@ -284,7 +285,7 @@ function ShellInner({
   const [cmdQuery, setCmdQuery] = useState('')
   const [activityOpen, setActivityOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'general' | 'sync'>('general')
+  const [settingsTab, setSettingsTab] = useState<'general' | 'sync' | 'ai'>('general')
   const [syncFocusRef, setSyncFocusRef] = useState<string | undefined>(undefined)
   const [newPassword, setNewPassword] = useState('')
   const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
@@ -581,8 +582,9 @@ function ShellInner({
   }, [modules])
 
   const hasSyncModule = useMemo(() => manifests.some((m) => m.id === 'sync' && m.enabled), [manifests])
+  const hasAI = useMemo(() => manifests.some((m) => m.id === 'ai' && m.enabled), [manifests])
 
-  const openSettings = useCallback((tab: 'general' | 'sync' = 'general', ref?: string) => {
+  const openSettings = useCallback((tab: 'general' | 'sync' | 'ai' = 'general', ref?: string) => {
     setSettingsTab(tab)
     setSyncFocusRef(ref)
     setSettingsOpen(true)
@@ -591,7 +593,7 @@ function ShellInner({
   // Handle route navigation targeting settings (e.g. from activity feed links)
   useEffect(() => {
     if (route.module === 'settings') {
-      openSettings(route.tab === 'sync' ? 'sync' : 'general', route.ref)
+      openSettings(route.tab === 'sync' || route.tab === 'ai' ? route.tab : 'general', route.ref)
       onNavigate({ module: 'workspace' })
     }
   }, [route.module, route.tab, route.ref, openSettings, onNavigate])
@@ -1630,20 +1632,29 @@ function ShellInner({
         maxWidth={settingsTab === 'sync' ? 840 : 700}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          {hasSyncModule && (
+          {(hasSyncModule || hasAI) && (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Segmented<'general' | 'sync'>
+              <Segmented<'general' | 'sync' | 'ai'>
                 value={settingsTab}
                 onChange={setSettingsTab}
                 options={[
                   { value: 'general', label: '通用与模块' },
-                  { value: 'sync', label: '同步与备份' },
+                  ...(hasAI ? [{ value: 'ai' as const, label: 'AI 模型' }] : []),
+                  ...(hasSyncModule ? [{ value: 'sync' as const, label: '同步与备份' }] : []),
                 ]}
               />
             </div>
           )}
 
-          {settingsTab === 'sync' && hasSyncModule ? (
+          {settingsTab === 'ai' && hasAI ? (
+            <AISettingsPane
+              events={eventsClient}
+              onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
+              confirm={async (o) =>
+                (await ui.confirm({ title: o.title, description: o.description || '', confirmLabel: o.confirmLabel, tone: o.danger ? 'danger' : 'primary' })).confirmed
+              }
+            />
+          ) : settingsTab === 'sync' && hasSyncModule ? (
             <SyncSettingsPane
               open={settingsOpen && settingsTab === 'sync'}
               events={eventsClient}

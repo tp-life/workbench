@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tp-life/workbench/activity"
+	"github.com/tp-life/workbench/ai"
 	"github.com/tp-life/workbench/broker"
 	"github.com/tp-life/workbench/core"
 	"github.com/tp-life/workbench/crypto"
@@ -36,6 +37,7 @@ type options struct {
 	syncMeta      []syncer.ModuleMeta
 	syncSetup     func(*syncer.Engine)
 	activitySetup func(*activity.Hub)
+	noAI          bool
 }
 
 // WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
@@ -71,6 +73,11 @@ func WithMasterKeyFD(fd int) Option {
 }
 
 // WithExtraHomeBlocks registers declarative home blocks from a distro.json manifest.
+// WithoutAI disables the built-in AI service (no /api/ai/* routes, App.AI() returns nil).
+func WithoutAI() Option {
+	return func(o *options) { o.noAI = true }
+}
+
 // WithActivitySetup customizes the activity hub before it starts (Persist policy, Decorate hook,
 // OnChange callback).
 func WithActivitySetup(fn func(*activity.Hub)) Option {
@@ -89,6 +96,7 @@ type App struct {
 	store        *store.Store
 	bus          *events.Bus
 	activity     *activity.Hub
+	ai           *ai.Service
 	broker       *broker.Broker
 	mods         []module.Module
 	syncAdapters []syncer.Adapter
@@ -171,6 +179,10 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 		activity: hub,
 		opts:     o,
 	}
+	if !o.noAI {
+		app.ai = ai.New(ai.NewKernelSettings(st))
+		app.mods = append(app.mods, app.ai)
+	}
 	app.broker = broker.New(
 		func(id string) bool {
 			if app.server == nil {
@@ -185,12 +197,16 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-func (a *App) Brand() *ResolvedBrand        { return a.brand }
-func (a *App) DB() *sql.DB                  { return a.store.DB() }
-func (a *App) Store() *store.Store          { return a.store }
-func (a *App) Cipher() *crypto.Cipher       { return a.cipher }
-func (a *App) Events() *events.Bus          { return a.bus }
-func (a *App) Activity() *activity.Hub      { return a.activity }
+func (a *App) Brand() *ResolvedBrand   { return a.brand }
+func (a *App) DB() *sql.DB             { return a.store.DB() }
+func (a *App) Store() *store.Store     { return a.store }
+func (a *App) Cipher() *crypto.Cipher  { return a.cipher }
+func (a *App) Events() *events.Bus     { return a.bus }
+func (a *App) Activity() *activity.Hub { return a.activity }
+
+// AI returns the shared AI service (nil with WithoutAI). Register extra providers on it before
+// Run, e.g. github.com/tp-life/workbench/ai/anthropic.Register(app.AI()).
+func (a *App) AI() *ai.Service              { return a.ai }
 func (a *App) Broker() *broker.Broker       { return a.broker }
 func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
 func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }

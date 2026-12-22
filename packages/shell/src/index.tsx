@@ -13,6 +13,19 @@ export { CapabilityBusPanel } from './CapabilityBusPanel'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
 export {
+  AISettingsPane,
+  aiApi,
+  streamSSE,
+  streamEvents,
+  MODEL_PRESETS,
+  TTS_PRESETS,
+  type AISettingsPaneProps,
+  type AIVoicePreviewer,
+  type AISettings,
+  type AIProvider,
+  type AIMessage,
+} from './AISettingsPane'
+export {
   applyThemeToDom,
   getSystemTheme,
   resolveTheme,

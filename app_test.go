@@ -243,3 +243,45 @@ func TestAppSyncWiringOptionsAndDefaults(t *testing.T) {
 		t.Fatalf("expected brand SyncPrefix %q, got %v", wantPrefix, cfg["prefix"])
 	}
 }
+
+func TestAppAIServiceMountedAndOptional(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "ai-test", AppName: "AITest", DefaultAddr: "127.0.0.1:9605", DefaultDataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer app.Close()
+	if app.AI() == nil {
+		t.Fatal("App.AI() is nil by default")
+	}
+	h := app.BuildHandler()
+	body := `{"provider":"openai","base_url":"https://llm.example/v1","model":"m","api_key":"sk-secret","via_proxy":false}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://127.0.0.1:9605/api/ai/settings", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "sk-secret") || !strings.Contains(rec.Body.String(), `"has_key":true`) {
+		t.Fatalf("save: %d %s", rec.Code, rec.Body.String())
+	}
+	cfg, err := app.AI().Settings()
+	if err != nil || cfg.APIKey != "sk-secret" || !app.AI().Configured() {
+		t.Fatalf("stored settings: %v %+v", err, cfg)
+	}
+	// The key is sealed at rest, never stored in the plain value column.
+	var plain string
+	_ = app.Store().DB().QueryRow(`SELECT COALESCE(value, '') FROM app_settings WHERE key = 'ai'`).Scan(&plain)
+	if strings.Contains(plain, "sk-secret") {
+		t.Fatalf("API key stored in plaintext: %q", plain)
+	}
+
+	off, err := New(BrandConfig{AppID: "ai-off", AppName: "AIOff", DefaultAddr: "127.0.0.1:9606", DefaultDataDir: t.TempDir()}, WithoutAI())
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer off.Close()
+	if off.AI() != nil {
+		t.Fatal("WithoutAI still built a service")
+	}
+	rec = httptest.NewRecorder()
+	off.BuildHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9606/api/ai/settings", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("WithoutAI still serves /api/ai/settings: %d", rec.Code)
+	}
+}
