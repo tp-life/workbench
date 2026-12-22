@@ -197,3 +197,39 @@ export {
   type HostInfo,
 } from './services/features'
 export { emitSettingsChanged, extensionSettingsTab, moduleSettingsTab, useSettingsChanged } from './services/settingsBus'
+export {
+  setCommandSearch,
+  setCommands,
+  useCommandRegistry,
+  useRegisterCommands as useRegisterShellCommands,
+  useRegisterSearch as useRegisterShellSearch,
+  type CommandRegistrySnapshot,
+  type ShellCommand,
+  type ShellCommandSearch,
+} from './services/commands'
+export {
+  AUTO_DUCK_RATIO,
+  AudioPlayerProvider,
+  PLAYBACK_RATES,
+  canOpenAudioTrackSource,
+  configureMedia,
+  formatAudioTime,
+  getSavedAudioPosition,
+  getShellMediaApi as getAudioMediaApi,
+  getShellMediaSnapshot as getAudioMediaSnapshot,
+  openAudioTrackSource,
+  subscribeShellMedia as subscribeAudioMedia,
+  useAudioPlayer,
+  useAudioProgress,
+  type AudioPlayerApi,
+  type AudioProgress,
+  type AudioStatus,
+  type AudioTrack,
+  type MediaTrack as AudioMediaTrack,
+  type SavedAudioPosition,
+  type SfxPreset,
+  type ShellMediaSnapshot,
+  type SynthPreset,
+} from './services/media/audio'
+export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoPlatform, type VideoPlayerApi, type VideoSlotRegistration, type VideoTrack } from './services/media/video'
+export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
