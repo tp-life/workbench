@@ -1,7 +1,9 @@
 package workbench
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,7 +16,9 @@ import (
 	"github.com/tp-life/workbench/crypto"
 	"github.com/tp-life/workbench/events"
 	"github.com/tp-life/workbench/module"
+	"github.com/tp-life/workbench/moduledata"
 	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
 )
 
 // fakeAuth admits a bearer "letmein" and a public /api/inbound/* route; everything else is denied.
@@ -205,5 +209,48 @@ func TestAppHostOwnedLifecycleSchemaAndBrand(t *testing.T) {
 	_ = app.Close()
 	if closed != 1 {
 		t.Fatalf("module closed %d times, want once (Close is idempotent)", closed)
+	}
+}
+
+type fakeBlobChannel struct{}
+
+func (fakeBlobChannel) ModuleBlobChannel(context.Context, string) (syncer.Backend, []byte, error) {
+	return nil, nil, errors.New("sync off")
+}
+
+// A host-provided records service (wired to the host's own sync engine) serves the records API.
+func TestAppWithHostModuleData(t *testing.T) {
+	dir := t.TempDir()
+	cip, _ := crypto.LoadOrCreate(filepath.Join(dir, "host.key"))
+	st, err := store.Open(filepath.Join(dir, "host.db"), cip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := moduledata.New(st, dir)
+	svc.Blobs = fakeBlobChannel{}
+	app, err := New(BrandConfig{AppID: "host-md", DefaultAddr: "127.0.0.1:9612", DefaultDataDir: dir},
+		WithExistingStore(st), WithAuthProvider(fakeAuth{}), WithoutExtensions(), WithoutSync(), WithModuleData(svc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	h := app.BuildHandler()
+	if app.Blobs() != svc {
+		t.Fatal("host records service not used")
+	}
+	if _, ok := svc.Blobs.(fakeBlobChannel); !ok {
+		t.Fatal("host blob channel replaced")
+	}
+	req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:9612/api/collections/v1/demo/items/r1", strings.NewReader(`{"data":{"title":"x"}}`))
+	req.Header.Set("Authorization", "Bearer letmein")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"id":"r1"`) {
+		t.Fatalf("PUT record: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := st.GetModuleRecord("demo", "items", "r1", false); err != nil {
+		t.Fatalf("record not stored: %v", err)
 	}
 }
