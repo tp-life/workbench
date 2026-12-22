@@ -960,3 +960,4 @@ export function FullscreenComposer({
   )
 }
 export { PaneSaveBar, Widget } from './widgets'
+export { EnvVarsEditor, formatEnvText, parseEnvText, type EnvVar } from './envVars'

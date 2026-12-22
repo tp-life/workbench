@@ -36,12 +36,18 @@ export interface ShellComponents {
   SlotCardHost?: ComponentType<any>
   /** Native file / folder picker next to a path input (desktop hosts only). */
   PathPickButton?: ComponentType<any>
+  /** Opens a directory chooser: the desktop's native dialog, else `fallback` (the page's own browser). */
+  chooseDirectory?: (opts: ChooseDirectoryOptions) => void
   /** Page of a module whose feature is turned off (offers to turn it on). */
   ModuleDisabled?: ComponentType<any>
   /** Read-only Markdown (AI answers, cards, READMEs). */
   Markdown?: ComponentType<any>
   /** Code editor with highlighting, line marks and selections. */
   CodeEditor?: ComponentType<any>
+  /** The alerts strip of the modules' summaries (home and 部署 · 概览). */
+  AlertsBar?: ComponentType<any>
+  /** Hook: the label of a module ID as the shell shows it (switcher, plugins, merged modules). */
+  useModuleLabel?: () => (id: string) => string
 }
 
 let comps: ShellComponents = {}
@@ -118,6 +124,19 @@ export interface PathPickButtonProps {
   title?: string
   onPick: (path: string) => void
   className?: string
+}
+
+export interface ChooseDirectoryOptions {
+  current?: string
+  title?: string
+  onPick: (path: string) => void
+  fallback: () => void
+}
+
+/** Opens a local directory chooser: the host's native dialog when it has one, otherwise `fallback`. */
+export function chooseDirectory(opts: ChooseDirectoryOptions) {
+  if (comps.chooseDirectory) comps.chooseDirectory(opts)
+  else opts.fallback()
 }
 
 /** A native file / folder picker button; renders nothing unless the host provides one (desktop). */
@@ -201,4 +220,21 @@ export function CodeEditor(props: CodeEditorProps) {
       style={{ minHeight: props.minHeight ?? 320 }}
     />
   )
+}
+
+/** The alerts strip of module summaries; renders nothing without the host's. */
+export function AlertsBar(props: { summaries: any[]; label: (id: string) => string }) {
+  const C = comps.AlertsBar
+  return C ? <C {...props} /> : null
+}
+
+const idLabel = (id: string) => id
+
+function useIdLabel() {
+  return idLabel
+}
+
+/** The label of a module ID as the shell shows it (the module ID without a host). */
+export function useModuleLabel(): (id: string) => string {
+  return (comps.useModuleLabel || useIdLabel)()
 }

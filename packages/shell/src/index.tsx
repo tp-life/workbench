@@ -239,6 +239,7 @@ export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoP
 export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
 export { ShellChromeProvider, openPaletteEvent, useModuleSettingsTab, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
 export {
+  AlertsBar,
   CodeEditor,
   Markdown,
   ModuleDisabled,
@@ -248,7 +249,10 @@ export {
   ShellSidebarNav,
   ShellSlotActionBar,
   ShellSlotCardHost,
+  chooseDirectory,
   configureShellComponents,
+  useModuleLabel,
+  type ChooseDirectoryOptions,
   type CodeEditorProps,
   type CodeLineMark,
   type MarkdownProps,
@@ -259,3 +263,4 @@ export {
   type ShellLayoutProps,
 } from './services/components'
 export { AIStatusCard } from './AIStatusCard'
+export { CapabilityNotice, CapabilityUnavailable } from './CapabilityUnavailable'

@@ -37,6 +37,8 @@ export interface ShellChromeApi {
   connectors: any[]
   refreshModules: () => void
   openConnectors(id?: string): void
+  /** Opens an SSH terminal on a host in the shell's terminal dock (distributions with one). */
+  openTerminal(host: any, opts?: { cwd?: string; label?: string; command?: string }): void
 }
 
 const ChromeCtx = createContext<ShellChromeApi | null>(null)
@@ -112,6 +114,7 @@ export function useShellChrome(): ShellChromeApi {
       connectors: [],
       refreshModules: noop,
       openConnectors: () => openSettingsByEvent('extensions'),
+      openTerminal: () => (host?.notify || console.info)('当前宿主没有终端', true),
     }),
     [host, mobileLayout, compactLayout, module, resolvedTheme],
   )
