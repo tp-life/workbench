@@ -69,7 +69,7 @@ const packages = [
     name: '@workbench/ui',
     dir: path.join(repoRoot, 'packages/ui'),
     entries: { index: 'src/index.tsx' },
-    copyFiles: [['src/styles.css', 'dist/styles.css']],
+    copyFiles: [['src/styles.css', 'dist/styles.css'], ['src/tokens.css', 'dist/tokens.css']],
   },
   {
     name: '@workbench/shell',
