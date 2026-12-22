@@ -66,7 +66,13 @@ for (const fp of goFiles) {
   for (const banned of FORBIDDEN_GO_SUBSTRINGS) {
     if (src.includes(banned)) fail(`${rel} imports forbidden dependency: ${banned}`)
   }
+  // Provider SDKs live only in their own sub-modules (e.g. ai/anthropic), never in the core kernel.
+  if (src.includes('anthropic-sdk-go') && !rel.startsWith(`ai${path.sep}anthropic${path.sep}`)) {
+    fail(`${rel} imports a provider SDK outside its sub-module: anthropic-sdk-go`)
+  }
 }
+const coreGoMod = fs.readFileSync(path.join(repoRoot, 'go.mod'), 'utf8')
+if (coreGoMod.includes('anthropic-sdk-go')) fail('go.mod (core kernel) requires anthropic-sdk-go; keep it in ai/anthropic/go.mod')
 
 const FORBIDDEN_GO_IDENTIFIERS = /\b(proxyd|Proxyd|tailscale|Tailscale|SyncMod[A-Z]\w*|TrashNote)\b/
 for (const fp of goFiles) {

@@ -45,11 +45,12 @@ var (
 )
 
 func New(st *store.Store, dataDir string) *Service {
-	blobDir := filepath.Join(dataDir, "module-blobs")
-	if dataDir != "" {
-		_ = os.MkdirAll(blobDir, 0o700)
+	// The directory is created on the first PutBlob, so a host that never stores blobs here (or
+	// drops the service) leaves no trace in its data directory.
+	if dataDir == "" {
+		return &Service{st: st}
 	}
-	return &Service{st: st, blobDir: blobDir}
+	return &Service{st: st, blobDir: filepath.Join(dataDir, "module-blobs")}
 }
 
 func (s *Service) ID() string   { return "module-data" }
@@ -159,6 +160,9 @@ func (s *Service) Mount(r chi.Router) {
 		if err != nil {
 			httpx.WriteErr(w, http.StatusInternalServerError, err)
 			return
+		}
+		if stats == nil {
+			stats = []store.ModuleCollectionStat{}
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"collections":        stats,

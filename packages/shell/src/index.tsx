@@ -1,10 +1,13 @@
+import { lazy } from 'react'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import '@workbench/ui/styles.css'
 import type { BrandPayload, WorkbenchModuleUI } from '@workbench/sdk'
-import { WorkbenchRoot } from './ShellApp'
+import { WorkbenchRoot, type SettingsTab } from './ShellApp'
 
-export { WorkbenchRoot } from './ShellApp'
+export { WorkbenchRoot, type SettingsTab } from './ShellApp'
+export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
+export { ModuleDataPane, type ModuleCollectionStat } from './ModuleDataPane'
 export { MediaProvider, useMedia } from './media'
 export { HostUIProvider, useHostUI } from './hostUI'
 export { WorkbenchBrokerRuntime } from './broker'
@@ -12,6 +15,19 @@ export { SlotActionBar, SlotCardHost } from './SlotHost'
 export { CapabilityBusPanel } from './CapabilityBusPanel'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
+export {
+  AISettingsPane,
+  aiApi,
+  streamSSE,
+  streamEvents,
+  MODEL_PRESETS,
+  TTS_PRESETS,
+  type AISettingsPaneProps,
+  type AIVoicePreviewer,
+  type AISettings,
+  type AIProvider,
+  type AIMessage,
+} from './AISettingsPane'
 export {
   applyThemeToDom,
   getSystemTheme,
@@ -21,11 +37,65 @@ export {
   type ThemePreference,
 } from './theme'
 export { isPageHidden, setDesktopHidden, subscribePageVisibility, usePageVisible } from './visibility'
+// Runtime extensions: the frontend plugin / external connector runtime and its host seam.
+export {
+  configurePluginHost,
+  hostKey,
+  type PluginHostServices,
+  type PluginBrokerPort,
+  type PluginPageLayoutProps,
+  type PluginNavItem,
+  type ShellApi as PluginShellApi,
+  type CommandItem as PluginCommandItem,
+  type ConfirmState as PluginConfirmState,
+  type UiLink as PluginUiLink,
+} from './plugins/host'
+export { kernelBrokerPort } from './plugins/brokerPort'
+export { PluginPages, PluginRuntimeBridge, RightDockHost, setRightDockMode } from './plugins/PluginHost'
+export { PluginWidget } from './plugins/PluginWidget'
+export { PluginMount } from './plugins/PluginMount'
+/** The plugin management panel as a lazy component (its own chunk; render it inside <Suspense>). */
+export const PluginsPanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/PluginsPanel').then((m) => ({ default: m.PluginsPanel })))
+export { ExtensionsPane, ExtensionHomeWidget, isExtensionBlock } from './plugins/kernelBridge'
+export {
+  usePlugins,
+  refreshPlugins,
+  refreshConnectors,
+  getPluginsState,
+  subscribePlugins,
+  pagePlugins,
+  extKey,
+  isConnector,
+  putConnector,
+  type MountFn,
+  type PluginRuntime,
+  type PluginsState,
+} from './plugins/store'
+export { ensurePluginActivated, restartPlugin, currentTheme, assetURL, openConnectorsEvent } from './plugins/runtime'
+export { pluginIcon } from './plugins/icons'
+export { addSnapshotRefresher, refreshPluginSnapshots } from './plugins/snapshots'
+export { SnapshotCard, decodeSnapshot, encodeSnapshot } from './plugins/SnapshotCard'
+export type {
+  PluginInfo,
+  DynamicConnectorInfo,
+  MountProps,
+  SettingField,
+  ConnectorInstallHints,
+  ConnectorInstallMethod,
+  ConnectorServiceRefInfo,
+  ConnectorServiceSpec,
+  NoteRefHandler,
+  NoteRefItem,
+  NoteSnapshotPayload,
+} from './plugins/types'
+
 export { isMac, modKey } from './platform'
 
 export interface CreateWorkbenchOptions {
   modules?: WorkbenchModuleUI[]
   brandOverride?: Partial<BrandPayload>
+  /** Host-specific settings pages appended to the settings center (e.g. desktop, SSH keys). */
+  extraSettingsTabs?: SettingsTab[]
 }
 
 export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
@@ -38,7 +108,7 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
         throw new Error(`Workbench mount target not found: ${String(selectorOrEl)}`)
       }
       const root = createRoot(target)
-      root.render(<WorkbenchRoot modules={modules} brandOverride={options.brandOverride} />)
+      root.render(<WorkbenchRoot modules={modules} brandOverride={options.brandOverride} extraSettingsTabs={options.extraSettingsTabs} />)
       return root
     },
   }

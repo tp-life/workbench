@@ -101,6 +101,10 @@ try {
       external: externalDeps,
       outdir: distDir,
       entryNames: '[name]',
+      // Keep dynamic import() boundaries as real chunks (lazy settings / connector panes stay out of
+      // a consumer's main bundle) and share code between entries instead of bundling it twice.
+      splitting: true,
+      chunkNames: 'chunks/[name]-[hash]',
       logLevel: 'warning',
     })
 

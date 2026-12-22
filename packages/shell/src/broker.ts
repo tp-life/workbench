@@ -13,12 +13,30 @@ export type RemoteCapabilityInfo = BrokerCapabilityStatus
 
 type LocalHandler = {
   providerId: string
+  title?: string
+  description?: string
+  effect?: 'read' | 'write'
+
   callCount: number
   lastCalledAt?: string
   lastCaller?: string
   consumers: Set<string>
-  fn: (input: any, meta: { callerId: string }) => Promise<any> | any
+  fn: (input: any, meta: { callerId: string; signal?: AbortSignal }) => Promise<any> | any
 }
+
+/** Options of a guarded call made on behalf of a sandboxed plugin or connector (callAs). */
+export interface BrokerCallAsOptions {
+  callerId?: string
+  /** Grants of the calling plugin/connector: a local capability needs `cap:<id>` (or `cap:*`). */
+  callerGrants?: string[]
+  /** Host-guarded endpoint of the caller ("/api/plugin-host/v1/<id>"): backend calls go through it. */
+  pluginEndpointBase?: string
+  timeoutMs?: number
+  signal?: AbortSignal
+  _chain?: string[]
+}
+
+const MAX_CALL_DEPTH = 4
 
 export class WorkbenchBrokerRuntime {
   private localCaps = new Map<string, LocalHandler>()
@@ -29,6 +47,8 @@ export class WorkbenchBrokerRuntime {
   private listeners = new Set<() => void>()
   private isEnabledFn: (moduleId: string) => boolean
   private contextResolver: ((moduleId: string) => WorkbenchModuleContext) | null = null
+  private wakeCapability: ((capId: string) => Promise<void>) | null = null
+  private wakeSlot: ((slotId: string) => void) | null = null
 
   constructor(isEnabledFn: (moduleId: string) => boolean) {
     this.isEnabledFn = isEnabledFn
@@ -41,6 +61,111 @@ export class WorkbenchBrokerRuntime {
 
   setContextResolver(fn: (moduleId: string) => WorkbenchModuleContext) {
     this.contextResolver = fn
+  }
+
+  /** Lazy activation: wake providers of `onCapability:<id>` before a call, `onSlot:<id>` on slot reads. */
+  setLazyWakeHooks(hooks: { onCapability: (capId: string) => Promise<void>; onSlot: (slotId: string) => void }) {
+    this.wakeCapability = hooks.onCapability
+    this.wakeSlot = hooks.onSlot
+  }
+
+  private touchSlot(slotId: string) {
+    try {
+      this.wakeSlot?.(slotId)
+    } catch {
+      // a failing wake hook never breaks slot rendering
+    }
+  }
+
+  /** Registers a local capability with display metadata (plugins / connectors). */
+  provideAs(
+    providerId: string,
+    spec: { id: string; title?: string; description?: string; effect?: 'read' | 'write' },
+    handler: (input: any, meta: { callerId: string; signal: AbortSignal }) => Promise<any> | any,
+  ): CleanupFn {
+    const off = this.clientFor(providerId).provide(spec.id, handler as any)
+    const loc = this.localCaps.get(spec.id)
+    if (loc) {
+      loc.title = spec.title
+      loc.description = spec.description
+      loc.effect = spec.effect
+    }
+    return off
+  }
+
+  isAvailable(capabilityId: string): boolean {
+    const rem = this.remoteCaps.get(capabilityId)
+    if (rem) return Boolean(rem.available && this.isEnabledFn(rem.provider_id))
+    const loc = this.localCaps.get(capabilityId)
+    return Boolean(loc && this.isEnabledFn(loc.providerId))
+  }
+
+  onAvailabilityChange(capabilityId: string, cb: (available: boolean) => void): CleanupFn {
+    let last = this.isAvailable(capabilityId)
+    return this.subscribe(() => {
+      const now = this.isAvailable(capabilityId)
+      if (now !== last) {
+        last = now
+        cb(now)
+      }
+    })
+  }
+
+  /**
+   * A guarded call: cycle / depth check, lazy wake of the provider, Gate 3 (`cap:<id>` grant)
+   * for local capabilities called by another plugin, and backend calls routed through the
+   * caller's host-guarded endpoint so the server-side grants apply.
+   */
+  async callAs<Res = any, Req = unknown>(capabilityId: string, input?: Req, opts?: BrokerCallAsOptions): Promise<Res> {
+    const callerId = opts?.callerId || 'shell'
+    const chain = opts?._chain || []
+    if (chain.length >= MAX_CALL_DEPTH || chain.includes(capabilityId)) {
+      throw new Error(`ERR_CAPABILITY_CYCLE: ${[...chain, capabilityId].join(' -> ')}`)
+    }
+    if (!this.localCaps.has(capabilityId) && !this.remoteCaps.has(capabilityId) && this.wakeCapability) {
+      await this.wakeCapability(capabilityId)
+    }
+    const remOwner = this.remoteCaps.get(capabilityId)
+    const loc = this.localCaps.get(capabilityId)
+    if (loc && (!remOwner || remOwner.provider_id === loc.providerId)) {
+      if (!this.isEnabledFn(loc.providerId) || (callerId !== 'shell' && !this.isEnabledFn(callerId))) {
+        throw new Error(`ERR_CAPABILITY_UNAVAILABLE: ${capabilityId}`)
+      }
+      if (opts?.pluginEndpointBase && callerId !== loc.providerId) {
+        const grants = opts.callerGrants || []
+        if (!grants.includes(`cap:${capabilityId}`) && !grants.includes('cap:*')) {
+          throw new Error(`ERR_CAPABILITY_DENIED: ${callerId} 未获得调用能力 ${capabilityId} 的授权`)
+        }
+      }
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), opts?.timeoutMs || 10_000)
+      opts?.signal?.addEventListener('abort', () => ctl.abort(), { once: true })
+      try {
+        const res = await loc.fn(input ?? {}, { callerId, signal: ctl.signal })
+        loc.callCount++
+        loc.lastCalledAt = new Date().toISOString()
+        loc.lastCaller = callerId
+        if (callerId !== 'shell' && callerId !== loc.providerId) loc.consumers.add(callerId)
+        this.notify()
+        return res as Res
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    const endpoint = opts?.pluginEndpointBase ? `${opts.pluginEndpointBase}/capabilities/call` : '/api/broker/v1/call'
+    const body = opts?.pluginEndpointBase
+      ? { capability: capabilityId, input: input ?? {}, timeout_ms: opts?.timeoutMs }
+      : { capability: capabilityId, caller_id: callerId, input: input ?? {}, timeout_ms: opts?.timeoutMs }
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    })
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok) throw new Error(data.error || `Broker HTTP ${resp.status}`)
+    void this.refreshTopology()
+    return data.result as Res
   }
 
   syncRemoteCapabilities(list: RemoteCapabilityInfo[]) {
@@ -80,8 +205,9 @@ export class WorkbenchBrokerRuntime {
       if (!seen.has(id)) {
         mergedCaps.push({
           id,
-          title: id,
-          effect: 'read',
+          title: loc.title || id,
+          description: loc.description,
+          effect: loc.effect || 'read',
           visibility: 'public',
           provider_id: loc.providerId,
           available: this.isEnabledFn(loc.providerId),
@@ -255,6 +381,7 @@ export class WorkbenchBrokerRuntime {
         }
       },
       getActions: (targetSlot, payload) => {
+        this.touchSlot(targetSlot)
         const list = this.slotActions.get(targetSlot) || []
         return list.filter((item) => {
           if (!this.isEnabledFn(item.contributorId)) return false
@@ -294,6 +421,7 @@ export class WorkbenchBrokerRuntime {
         }
       },
       getCards: (targetSlot, payload) => {
+        this.touchSlot(targetSlot)
         const list = this.slotCards.get(targetSlot) || []
         return list.filter((item) => {
           if (!this.isEnabledFn(item.contributorId)) return false

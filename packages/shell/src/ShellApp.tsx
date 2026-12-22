@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -49,7 +49,20 @@ import { MediaProvider, useMedia } from './media'
 import { WorkbenchBrokerRuntime } from './broker'
 import { CapabilityBusPanel } from './CapabilityBusPanel'
 import { SyncSettingsPane } from './SyncSettingsPane'
+import { AISettingsPane } from './AISettingsPane'
+import { APITokensPane } from './APITokensPane'
+import { ModuleDataPane } from './ModuleDataPane'
 import { applyThemeToDom } from './theme'
+import { PluginPages, PluginRuntimeBridge, RightDockHost } from './plugins/PluginHost'
+import {
+  ExtensionHomeWidget,
+  ExtensionsPane,
+  isExtensionBlock,
+  useExtensionBlockTitle,
+  useKernelPluginHost,
+  usePluginPageIds,
+  usePluginRail,
+} from './plugins/kernelBridge'
 
 interface BackendSettingField {
   key: string
@@ -101,19 +114,17 @@ interface ModuleSummary {
   error?: string
 }
 
+// ActivityItem mirrors workbench/activity.Activity (GET /api/activity).
 interface ActivityItem {
-  id: number
-  type?: string
-  event_type?: string
-  source: string
+  seq: number
+  at: string
+  type: string
+  module: string
   severity: string
-  summary: string
+  title: string
   detail?: string
-  link?: string
-  link_json?: string
-  created_at: string
+  link?: RouteTarget
   read?: boolean
-  read_at?: string
 }
 
 function parseRouteHash(): RouteTarget {
@@ -247,6 +258,15 @@ function createBlobClient(moduleId: string): BlobStoreClient {
   }
 }
 
+/** An extra page in the settings center, contributed by the host distribution. */
+export interface SettingsTab {
+  id: string
+  label: string
+  /** Dialog width while this tab is open (default 700). */
+  maxWidth?: number
+  render: (ctx: { close: () => void; notify: (msg: string, isError?: boolean) => void }) => ReactNode
+}
+
 function ShellInner({
   brand,
   modules,
@@ -257,7 +277,9 @@ function ShellInner({
   onLoggedOut,
   route,
   onNavigate,
+  extraSettingsTabs = [],
 }: {
+  extraSettingsTabs?: SettingsTab[]
   brand: BrandPayload
   modules: WorkbenchModuleUI[]
   theme: 'light' | 'dark'
@@ -286,7 +308,7 @@ function ShellInner({
   const [cmdQuery, setCmdQuery] = useState('')
   const [activityOpen, setActivityOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'general' | 'sync'>('general')
+  const [settingsTab, setSettingsTab] = useState<string>('general')
   const [syncFocusRef, setSyncFocusRef] = useState<string | undefined>(undefined)
   const [newPassword, setNewPassword] = useState('')
   const [settingsDrafts, setSettingsDrafts] = useState<Record<string, string>>({})
@@ -583,17 +605,51 @@ function ShellInner({
   }, [modules])
 
   const hasSyncModule = useMemo(() => manifests.some((m) => m.id === 'sync' && m.enabled), [manifests])
+  const hasAI = useMemo(() => manifests.some((m) => m.id === 'ai' && m.enabled), [manifests])
 
-  const openSettings = useCallback((tab: 'general' | 'sync' = 'general', ref?: string) => {
+  const openSettings = useCallback((tab: string = 'general', ref?: string) => {
     setSettingsTab(tab)
     setSyncFocusRef(ref)
     setSettingsOpen(true)
   }, [])
 
+  // Runtime extensions (frontend plugins / external connectors) when the host serves them.
+  const [hasExtensions, setHasExtensions] = useState(false)
+  useEffect(() => {
+    void jsonFetch<{ extensions?: boolean }>('/api/host')
+      .then((h) => setHasExtensions(Boolean(h.extensions)))
+      .catch(() => {})
+  }, [])
+  useKernelPluginHost({
+    keyPrefix: brand.storage_prefix || brand.app_id || 'workbench',
+    broker: brokerRef.current!,
+    ui,
+    media,
+    route,
+    navigate: onNavigate,
+    subscribeLive: eventsClient.subscribe,
+    registerCommands: (group, items) => {
+      const tok = Symbol(group)
+      dynamicCommandsRef.current.set(tok, {
+        moduleId: group,
+        items: items.map((c) => ({ id: c.id, title: c.title, sub: c.sub || c.category, run: () => c.run() })),
+      })
+      setCmdTick((t) => t + 1)
+      return () => {
+        if (dynamicCommandsRef.current.delete(tok)) setCmdTick((t) => t + 1)
+      }
+    },
+    openSettings,
+  })
+  const pluginRail = usePluginRail()
+  const pluginPageIds = usePluginPageIds()
+  const extensionBlockTitle = useExtensionBlockTitle()
+  const onPluginPage = hasExtensions && pluginPageIds.has(route.module)
+
   // Handle route navigation targeting settings (e.g. from activity feed links)
   useEffect(() => {
     if (route.module === 'settings') {
-      openSettings(route.tab === 'sync' ? 'sync' : 'general', route.ref)
+      openSettings(route.tab || 'general', route.ref)
       onNavigate({ module: 'workspace' })
     }
   }, [route.module, route.tab, route.ref, openSettings, onNavigate])
@@ -715,9 +771,12 @@ function ShellInner({
   }, [summaries])
   const blockMetaMap = useMemo(() => {
     const m = new Map<string, WorkspaceBlockMeta>()
-    for (const b of blocks) m.set(b.id, b)
+    for (const b of blocks) {
+      const extTitle = isExtensionBlock(b.id) ? extensionBlockTitle(b.id) : undefined
+      m.set(b.id, extTitle ? { ...b, title: extTitle } : b)
+    }
     return m
-  }, [blocks])
+  }, [blocks, extensionBlockTitle])
 
   const allCommands = useMemo(() => {
     const cmds: { id: string; title: string; sub?: string; run: () => void }[] = [
@@ -774,7 +833,18 @@ function ShellInner({
     !isFullBleed && !navCollapsed && Boolean(activeModuleUI?.navItems && activeModuleUI.navItems.length > 0)
 
   return (
-    <div style={{ display: 'flex', height: '100vh', overflow: 'hidden', background: 'var(--color-canvas)' }}>
+    <div
+      style={{
+        display: 'flex',
+        height: '100vh',
+        overflow: 'hidden',
+        background: 'var(--color-canvas)',
+        // The plugin right dock is fixed to the viewport edge and publishes its width.
+        paddingRight: 'var(--right-dock-w, 0px)',
+        boxSizing: 'border-box',
+      }}
+    >
+      {hasExtensions && <PluginRuntimeBridge />}
       {/* 56px Primary Navigation Rail */}
       <aside
         aria-label="主导航栏"
@@ -837,6 +907,13 @@ function ShellInner({
             </RailIconButton>
           )
         })}
+
+        {hasExtensions &&
+          pluginRail.map((p) => (
+            <RailIconButton key={`plugin:${p.id}`} active={route.module === p.id} label={p.title} onClick={() => onNavigate({ module: p.id })}>
+              <p.Icon size={18} />
+            </RailIconButton>
+          ))}
 
         <div style={{ flex: 1 }} />
 
@@ -957,7 +1034,10 @@ function ShellInner({
             <span style={{ fontSize: 14, color: 'var(--color-muted)' }}>
               {route.module === 'workspace'
                 ? '工作台总览'
-                : activeModuleUI?.title || manifests.find((m) => m.id === route.module)?.title || route.module}
+                : activeModuleUI?.title ||
+                  manifests.find((m) => m.id === route.module)?.title ||
+                  pluginRail.find((p) => p.id === route.module)?.title ||
+                  route.module}
             </span>
           </div>
 
@@ -1325,7 +1405,7 @@ function ShellInner({
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                               {activities.slice(0, 5).map((act) => (
                                 <div
-                                  key={act.id}
+                                  key={act.seq}
                                   style={{
                                     display: 'flex',
                                     alignItems: 'center',
@@ -1336,19 +1416,21 @@ function ShellInner({
                                   }}
                                 >
                                   <div>
-                                    <span style={{ fontWeight: 500 }}>{act.summary}</span>
+                                    <span style={{ fontWeight: 500 }}>{act.title}</span>
                                     <span style={{ color: 'var(--color-muted)', marginLeft: 8, fontSize: 12 }}>
-                                      [{act.source}]
+                                      [{act.module}]
                                     </span>
                                   </div>
                                   <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-subtle)' }}>
-                                    {new Date(act.created_at).toLocaleTimeString()}
+                                    {new Date(act.at).toLocaleTimeString()}
                                   </span>
                                 </div>
                               ))}
                             </div>
                           )}
                         </Card>
+                      ) : hasExtensions && isExtensionBlock(blockId) ? (
+                        <ExtensionHomeWidget blockId={blockId} editing={editingHome} span={span} inSide={inSide} />
                       ) : CustomWidget && meta ? (
                         <CustomWidget ctx={makeContext(meta.module_id)} span={span} />
                       ) : (
@@ -1503,7 +1585,13 @@ function ShellInner({
             )
           })}
 
-          {route.module !== 'workspace' && (!activeModuleUI || (!activeModuleUI.Page && !activeModuleUI.lazyPage)) ? (
+          {hasExtensions && (
+            <div style={onPluginPage ? { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } : { display: 'contents' }}>
+              <PluginPages module={route.module} />
+            </div>
+          )}
+
+          {route.module !== 'workspace' && !onPluginPage && (!activeModuleUI || (!activeModuleUI.Page && !activeModuleUI.lazyPage)) ? (
             <EmptyState
               title={`模块「${route.module}」尚未注册前端视图或已被停用`}
               hint="该模块可能仅提供后端 API / Broker 能力，或者尚未在前端入口传入 modules 列表。"
@@ -1516,6 +1604,7 @@ function ShellInner({
           ) : null}
           </div>
         </main>
+        {hasExtensions && <RightDockHost />}
       </div>
 
       {/* Command Palette (Cmd+K) */}
@@ -1579,7 +1668,7 @@ function ShellInner({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {activities.map((a) => (
               <div
-                key={a.id}
+                key={a.seq}
                 style={{
                   padding: '10px 12px',
                   borderRadius: 'var(--radius-md)',
@@ -1588,17 +1677,16 @@ function ShellInner({
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Pill tone={(a.severity as Tone) || 'info'} label={a.source} />
+                  <Pill tone={(a.severity as Tone) || 'info'} label={a.module} />
                   <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>
-                    {new Date(a.created_at).toLocaleString()}
+                    {new Date(a.at).toLocaleString()}
                   </span>
                 </div>
-                <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.summary}</div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.title}</div>
                 {a.detail && <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 3 }}>{a.detail}</div>}
-                {(a.link_json || a.link) && (() => {
+                {a.link?.module && (() => {
                   try {
-                    const target = JSON.parse((a.link_json || a.link)!) as RouteTarget
-                    if (!target?.module) return null
+                    const target = a.link as RouteTarget
                     return (
                       <div style={{ marginTop: 8 }}>
                         <button
@@ -1630,23 +1718,52 @@ function ShellInner({
         title={`${brand.app_name} · 统一设置中心`}
         subtitle="宿主外观、安全访问口令、模块热插拔开关、多端同步与能力总线拓扑"
         onClose={() => setSettingsOpen(false)}
-        maxWidth={settingsTab === 'sync' ? 840 : 700}
+        maxWidth={settingsTab === 'sync' ? 840 : settingsTab === 'extensions' ? 980 : extraSettingsTabs.find((t) => t.id === settingsTab)?.maxWidth || 700}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          {hasSyncModule && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Segmented<'general' | 'sync'>
-                value={settingsTab}
-                onChange={setSettingsTab}
-                options={[
-                  { value: 'general', label: '通用与模块' },
-                  { value: 'sync', label: '同步与备份' },
-                ]}
-              />
-            </div>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', overflowX: 'auto' }}>
+            <Segmented<string>
+              value={settingsTab}
+              onChange={setSettingsTab}
+              options={[
+                { value: 'general', label: '通用与模块' },
+                ...(hasAI ? [{ value: 'ai', label: 'AI 模型' }] : []),
+                { value: 'tokens', label: '接入令牌' },
+                { value: 'data', label: '模块数据' },
+                ...(hasSyncModule ? [{ value: 'sync', label: '同步与备份' }] : []),
+                ...(hasExtensions ? [{ value: 'extensions', label: '扩展' }] : []),
+                ...extraSettingsTabs.map((t) => ({ value: t.id, label: t.label })),
+              ]}
+            />
+          </div>
 
-          {settingsTab === 'sync' && hasSyncModule ? (
+          {extraSettingsTabs.some((t) => t.id === settingsTab) ? (
+            extraSettingsTabs
+              .find((t) => t.id === settingsTab)!
+              .render({
+                close: () => setSettingsOpen(false),
+                notify: (message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message }),
+              })
+          ) : settingsTab === 'extensions' && hasExtensions ? (
+            <ExtensionsPane notify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })} />
+          ) : settingsTab === 'data' ? (
+            <ModuleDataPane moduleTitle={(id) => manifests.find((m) => m.id === id)?.title} />
+          ) : settingsTab === 'tokens' ? (
+            <APITokensPane
+              onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
+              confirm={async (o) =>
+                (await ui.confirm({ title: o.title, description: o.description || '', confirmLabel: o.confirmLabel, tone: o.danger ? 'danger' : 'primary' })).confirmed
+              }
+            />
+          ) : settingsTab === 'ai' && hasAI ? (
+            <AISettingsPane
+              events={eventsClient}
+              onNotify={(message, isError) => ui.toast({ tone: isError ? 'error' : 'ok', message })}
+              confirm={async (o) =>
+                (await ui.confirm({ title: o.title, description: o.description || '', confirmLabel: o.confirmLabel, tone: o.danger ? 'danger' : 'primary' })).confirmed
+              }
+            />
+          ) : settingsTab === 'sync' && hasSyncModule ? (
             <SyncSettingsPane
               open={settingsOpen && settingsTab === 'sync'}
               events={eventsClient}
@@ -1964,9 +2081,12 @@ function SummaryBlockCard({
 export function WorkbenchRoot({
   modules,
   brandOverride,
+  extraSettingsTabs,
 }: {
   modules: WorkbenchModuleUI[]
   brandOverride?: Partial<BrandPayload>
+  /** Host-specific settings pages appended to the settings center. */
+  extraSettingsTabs?: SettingsTab[]
 }) {
   const [brand, setBrand] = useState<BrandPayload | null>(null)
   const [authState, setAuthState] = useState<{
@@ -2139,6 +2259,7 @@ export function WorkbenchRoot({
           onLoggedOut={() => setAuthState((s) => ({ ...s, authenticated: false }))}
           route={route}
           onNavigate={handleNavigate}
+          extraSettingsTabs={extraSettingsTabs}
         />
       </MediaProvider>
     </HostUIProvider>

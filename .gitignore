@@ -8,3 +8,7 @@ packages/*/node_modules/
 *.db-wal
 *.tgz
 .DS_Store
+
+# Built SPAs are embedded with go:embed and committed, chunks included.
+!webui/dist/
+!examples/starter-app/webui/dist/

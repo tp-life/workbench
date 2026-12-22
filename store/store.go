@@ -257,12 +257,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    token_hash  TEXT NOT NULL UNIQUE,
-    scopes_json TEXT NOT NULL DEFAULT '[]',
-    created_at  DATETIME NOT NULL,
-    last_used   DATETIME
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    hint         TEXT NOT NULL DEFAULT '',
+    token_hash   TEXT NOT NULL UNIQUE,
+    scopes       TEXT NOT NULL DEFAULT '',
+    created_at   DATETIME NOT NULL,
+    last_used_at DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -306,50 +307,6 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     last_snapshot    TEXT NOT NULL DEFAULT '',
     updated_at       DATETIME NOT NULL,
     PRIMARY KEY (module, remote_device_id)
-);
-
-CREATE TABLE IF NOT EXISTS plugins (
-    id                  TEXT PRIMARY KEY,
-    name                TEXT NOT NULL,
-    version             TEXT NOT NULL,
-    description         TEXT NOT NULL DEFAULT '',
-    author              TEXT NOT NULL DEFAULT '',
-    source              TEXT NOT NULL DEFAULT 'local',
-    repo                TEXT NOT NULL DEFAULT '',
-    ref                 TEXT NOT NULL DEFAULT '',
-    dev_path            TEXT NOT NULL DEFAULT '',
-    enabled             INTEGER NOT NULL DEFAULT 1,
-    manifest_json       TEXT NOT NULL,
-    granted_perms       TEXT NOT NULL DEFAULT '[]',
-    granted_caps        TEXT NOT NULL DEFAULT '[]',
-    granted_hosts       TEXT NOT NULL DEFAULT '[]',
-    allow_local_network INTEGER NOT NULL DEFAULT 0,
-    installed_at        DATETIME NOT NULL,
-    updated_at          DATETIME NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_kv (
-    plugin_id   TEXT NOT NULL,
-    key         TEXT NOT NULL,
-    value_json  TEXT NOT NULL DEFAULT '',
-    sealed      TEXT NOT NULL DEFAULT '',
-    secret      INTEGER NOT NULL DEFAULT 0,
-    local_only  INTEGER NOT NULL DEFAULT 0,
-    updated_at  DATETIME NOT NULL,
-    PRIMARY KEY (plugin_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS dynamic_connectors (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    base_url      TEXT NOT NULL,
-    sync_mode     TEXT NOT NULL DEFAULT 'per_device',
-    enabled       INTEGER NOT NULL DEFAULT 1,
-    manifest_json TEXT NOT NULL DEFAULT '{}',
-    granted_perms TEXT NOT NULL DEFAULT '[]',
-    granted_caps  TEXT NOT NULL DEFAULT '[]',
-    sealed_auth   TEXT NOT NULL DEFAULT '',
-    updated_at    DATETIME NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS module_records (
@@ -737,12 +694,59 @@ func (s *Store) GetWorkbenchLayout() (WorkbenchLayout, error) {
 	return l, nil
 }
 
+// SaveWorkbenchLayout stores the home layout and queues the ("preferences", "pref",
+// "workbench_layout") sync change (the entity the preferences adapter exports).
 func (s *Store) SaveWorkbenchLayout(l WorkbenchLayout) error {
+	if err := s.SyncSaveWorkbenchLayout(l); err != nil {
+		return err
+	}
+	return s.RecordSyncChange("preferences", "pref", "workbench_layout", false)
+}
+
+// SyncSaveWorkbenchLayout stores the home layout without emitting to sync_outbox (sync apply path).
+func (s *Store) SyncSaveWorkbenchLayout(l WorkbenchLayout) error {
 	raw, err := json.Marshal(l)
 	if err != nil {
 		return err
 	}
-	return s.PutSetting("workbench_layout", string(raw), true)
+	return s.SyncPutSetting("workbench_layout", string(raw))
+}
+
+// GetSidebarOrder returns the saved module rail order and overflow set (Order/Hidden only).
+func (s *Store) GetSidebarOrder() (WorkbenchLayout, error) {
+	raw, ok, err := s.GetSetting("sidebar_order")
+	if err != nil || !ok || raw == "" {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, err
+	}
+	var l WorkbenchLayout
+	if err := json.Unmarshal([]byte(raw), &l); err != nil {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, nil
+	}
+	if l.Order == nil {
+		l.Order = []string{}
+	}
+	if l.Hidden == nil {
+		l.Hidden = []string{}
+	}
+	return l, nil
+}
+
+// SaveSidebarOrder stores the module rail order and queues the ("preferences", "pref",
+// "sidebar_order") sync change.
+func (s *Store) SaveSidebarOrder(l WorkbenchLayout) error {
+	if err := s.SyncSaveSidebarOrder(l); err != nil {
+		return err
+	}
+	return s.RecordSyncChange("preferences", "pref", "sidebar_order", false)
+}
+
+// SyncSaveSidebarOrder stores the module rail order without emitting to sync_outbox (sync apply path).
+func (s *Store) SyncSaveSidebarOrder(l WorkbenchLayout) error {
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return s.SyncPutSetting("sidebar_order", string(raw))
 }
 
 func (s *Store) AppendActivity(evType, source, severity, summary, detail, linkJSON string) error {
