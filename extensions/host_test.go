@@ -156,7 +156,7 @@ func TestPluginCollectionsOnKernelStore(t *testing.T) {
 	if code := do(t, r, http.MethodDelete, "/api/plugins/book-log?purge_data=true", nil, nil); code != 200 {
 		t.Fatalf("uninstall: %d", code)
 	}
-	if _, err := st.GetModuleRecord("book-log", "books", "b1"); err == nil {
+	if _, err := st.GetModuleRecord("book-log", "books", "b1", false); err == nil {
 		t.Fatal("records kept after purge")
 	}
 }

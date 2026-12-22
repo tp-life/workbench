@@ -84,7 +84,7 @@ func (m *Module) Manifest() module.Manifest {
 }
 
 func (m *Module) Summary(_ context.Context) (module.Summary, error) {
-	records, _ := m.st.QueryModuleRecords("pomodoro", "sessions", store.RecordQuery{Limit: 200})
+	records, _, _ := m.st.QueryModuleRecords(store.ModuleRecordQuery{ModuleID: "pomodoro", Collection: "sessions", Limit: 200})
 	totalSessions := len(records)
 	var totalMinutes float64
 	for _, r := range records {

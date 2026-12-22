@@ -51,6 +51,7 @@ type options struct {
 	healthExt     func(map[string]any)
 	idempotency   core.IdempotencyStore
 	noRecords     bool
+	moduleData    *moduledata.Service
 	tokenSvc      *apitokens.Service
 	hostLifecycle bool
 	hostSchema    bool
@@ -211,10 +212,16 @@ func WithIdempotencyStore(st core.IdempotencyStore) Option {
 	return func(o *options) { o.idempotency = st }
 }
 
-// WithoutKernelRecords drops the kernel structured records API (/collections/v1/*) and module data
-// service, for hosts with their own records storage.
+// WithoutKernelRecords drops the structured records and blob API (/module-data/v1, /collections/v1,
+// /blobs/v1, and the plugin /db and /blobs routes), for hosts with their own records storage.
 func WithoutKernelRecords() Option {
 	return func(o *options) { o.noRecords = true }
+}
+
+// WithModuleData uses the host's records service (for example one whose Blobs channel is the host's
+// own sync engine) for the records and blob routes and the plugin /db and /blobs routes.
+func WithModuleData(svc *moduledata.Service) Option {
+	return func(o *options) { o.moduleData = svc }
 }
 
 // WithTokenService uses the host's scoped API token service (its routes, prefix and self info).
@@ -384,6 +391,11 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 			ext.Plugins.AI = app.ai
 		}
 		ext.Connectors.PrivateNetAllowed = func() bool { return !resolved.IsServer() || resolved.AllowExec }
+		if o.noRecords {
+			ext.Data = nil
+		} else if o.moduleData != nil {
+			ext.Data = o.moduleData
+		}
 		app.ext = ext
 	}
 	return app, nil
@@ -572,6 +584,18 @@ func (a *App) BuildHandler() http.Handler {
 		srv.NoSettings = a.opts.noSettings
 		if a.opts.noRecords {
 			srv.NoRecords, srv.Blobs = true, nil
+		} else {
+			// One records service serves the panel routes, the plugin /db and /blobs routes, and
+			// uploads blob copies through the sync engine.
+			switch {
+			case a.opts.moduleData != nil:
+				srv.Blobs = a.opts.moduleData
+			case a.ext != nil && a.ext.Data != nil:
+				srv.Blobs = a.ext.Data
+			}
+			if a.sync != nil && srv.Blobs.Blobs == nil {
+				srv.Blobs.Blobs = a.sync
+			}
 		}
 		rules := append([]features.CapRule(nil), a.opts.capRules...)
 		for _, m := range a.mods {

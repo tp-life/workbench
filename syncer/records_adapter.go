@@ -4,23 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/tp-life/workbench/store"
 )
 
-// RecordsModule is the sync module ID of the kernel's structured record store (module_records).
-const RecordsModule = "module_data"
+// RecordsModule is the sync module ID of the structured record store (module_records).
+const RecordsModule = store.RecordsSyncModule
 
-// RecordsAdapter syncs the kernel's Tier 2 structured collections (module_records):
+// RecordsAdapter syncs Tier 2 structured collections (module_records, sync module "module_data"):
 //
 //   - EntityType "record", EntityID store.ModuleRecordSyncID(module, collection, id) — the same key
-//     store.UpsertModuleRecord / DeleteModuleRecord pass to RecordSyncChange.
-//   - Merge: top-level body fields carry their own HLCs (field_hlcs, "del:<key>" for removals), so
-//     offline edits to different fields of one record merge without a conflict.
-//   - Secrets travel only with ExportOpts.IncludeCredentials; otherwise the payload says
-//     redacted_secrets and the receiver keeps its own.
-//   - Local-only records (local_only = 1) never leave the device.
+//     the store's local writes pass to RecordSyncChange.
+//   - Merge: a three-way merge per top-level JSON field (field hashes "h:<key>" against the last
+//     synced base), so offline edits to different fields of one record merge without a conflict;
+//     same-field collisions resolve by HLC and log a field_conflict in the Conflict Center. The index
+//     columns merge as one group (__meta), the secrets map as another (__secrets).
+//   - Secrets travel only with IncludeCredentials (sync_credentials). With it off every payload says
+//     redacted_secrets, so devices holding different local secrets (or none) hash identically, and the
+//     receiver keeps its own secrets.
+//   - Local-only records (local_only = 1) never leave the device and are never overwritten.
+//   - Sync writes go through SyncUpsertModuleRecord / SyncDeleteModuleRecord, which never record an
+//     outbox change, so a converged second sync uploads 0 bytes.
+
 type RecordsAdapter struct {
 	st *store.Store
 }
@@ -35,11 +42,11 @@ func (a *RecordsAdapter) SyncMeta() ModuleMeta {
 	return ModuleMeta{ID: RecordsModule, Title: "结构化模块数据", DefaultEnabled: true, Order: 1000}
 }
 
-type recordPayload struct {
+type moduleRecordPayload struct {
 	ModuleID        string            `json:"module_id"`
 	Collection      string            `json:"collection"`
 	ID              string            `json:"id"`
-	Body            map[string]any    `json:"body"`
+	Data            json.RawMessage   `json:"data"`
 	Secrets         map[string]string `json:"secrets,omitempty"`
 	RedactedSecrets bool              `json:"redacted_secrets,omitempty"`
 	IdxStr1         string            `json:"idx_str_1,omitempty"`
@@ -49,21 +56,87 @@ type recordPayload struct {
 	CreatedAt       time.Time         `json:"created_at"`
 }
 
-func (a *RecordsAdapter) export(r store.ModuleRecord, includeCreds bool) ChangeRecord {
-	body := r.Body
-	if body == nil {
-		body = map[string]any{}
+const (
+	metaGroupKey    = "__meta"
+	secretsGroupKey = "__secrets"
+)
+
+func topFieldHashes(pl moduleRecordPayload) (map[string]string, map[string]json.RawMessage) {
+	hashes := map[string]string{}
+	_, fields, err := store.NormalizeJSONDocument(pl.Data)
+	if err != nil {
+		fields = map[string]json.RawMessage{}
 	}
-	pl := recordPayload{
+	for k, rawVal := range fields {
+		h, _ := CanonicalHash(rawVal)
+		hashes[k] = h
+	}
+	metaObj := map[string]any{
+		"s1": pl.IdxStr1,
+		"s2": pl.IdxStr2,
+		"n1": pl.IdxNum1,
+		"st": pl.SearchText,
+	}
+	mh, _ := CanonicalHash(metaObj)
+	hashes[metaGroupKey] = mh
+	if !pl.RedactedSecrets {
+		secMap := pl.Secrets
+		if secMap == nil {
+			secMap = map[string]string{}
+		}
+		sh, _ := CanonicalHash(secMap)
+		hashes[secretsGroupKey] = sh
+	}
+	return hashes, fields
+}
+
+func (a *RecordsAdapter) buildFieldHLCs(entityID string, rec store.ModuleRecord, pl moduleRecordPayload) map[string]string {
+	curHashes, _ := topFieldHashes(pl)
+	out := map[string]string{}
+	prev, _ := a.st.GetSyncState(RecordsModule, "record", entityID)
+
+	keys := make([]string, 0, len(curHashes))
+	for k := range curHashes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		out["h:"+k] = curHashes[k]
+		if prev != nil && prev.FieldHLCs["h:"+k] == curHashes[k] {
+			if v := prev.FieldHLCs[k]; v != "" {
+				out[k] = v
+			} else {
+				out[k] = prev.BaseHLC
+			}
+			continue
+		}
+		if k != metaGroupKey {
+			if v := rec.FieldHLCs[k]; v != "" {
+				out[k] = v
+				continue
+			}
+		}
+		out[k] = "" // stamped with push record HLC
+	}
+	return out
+}
+
+func (a *RecordsAdapter) exportOne(r store.ModuleRecord, includeCreds bool) ChangeRecord {
+	normData, _, err := store.NormalizeJSONDocument(r.Data)
+	if err != nil {
+		normData = json.RawMessage(`{}`)
+	}
+	pl := moduleRecordPayload{
 		ModuleID:   r.ModuleID,
 		Collection: r.Collection,
-		ID:         r.RecordID,
-		Body:       body,
+		ID:         r.ID,
+		Data:       normData,
 		IdxStr1:    r.IdxStr1,
 		IdxStr2:    r.IdxStr2,
 		IdxNum1:    r.IdxNum1,
 		SearchText: r.SearchText,
-		CreatedAt:  r.CreatedAt.UTC().Truncate(time.Second),
+		CreatedAt:  r.CreatedAt.UTC().Truncate(time.Millisecond),
 	}
 	if includeCreds {
 		if len(r.Secrets) > 0 {
@@ -74,20 +147,15 @@ func (a *RecordsAdapter) export(r store.ModuleRecord, includeCreds bool) ChangeR
 		// secrets (or one with none) hash identically and never ping-pong.
 		pl.RedactedSecrets = true
 	}
-	raw, h := MarshalAndHash(pl)
-	var fh map[string]string
-	if len(r.FieldHLCs) > 0 {
-		fh = make(map[string]string, len(r.FieldHLCs))
-		for k, v := range r.FieldHLCs {
-			fh[k] = v
-		}
-	}
+	raw, _ := json.Marshal(pl)
+	h, _ := CanonicalHash(pl)
+	entityID := store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.ID)
 	return ChangeRecord{
 		EntityType: "record",
-		EntityID:   store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.RecordID),
+		EntityID:   entityID,
 		Hash:       h,
 		Payload:    raw,
-		FieldHLCs:  fh,
+		FieldHLCs:  a.buildFieldHLCs(entityID, r, pl),
 	}
 }
 
@@ -98,7 +166,7 @@ func (a *RecordsAdapter) ExportAll(_ context.Context, opts ExportOpts) ([]Change
 	}
 	out := make([]ChangeRecord, 0, len(list))
 	for _, r := range list {
-		out = append(out, a.export(r, opts.IncludeCredentials))
+		out = append(out, a.exportOne(r, opts.IncludeCredentials))
 	}
 	return out, nil
 }
@@ -107,163 +175,460 @@ func (a *RecordsAdapter) ExportEntity(_ context.Context, entityType, entityID st
 	if entityType != "record" {
 		return nil, nil
 	}
-	r, err := a.st.FindModuleRecordBySyncID(entityID)
+	rec, err := a.st.FindModuleRecordBySyncID(entityID, true)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	cr := a.export(*r, opts.IncludeCredentials)
+	cr := a.exportOne(*rec, opts.IncludeCredentials)
 	return &cr, nil
 }
 
-func decodeRecordPayload(rec ChangeRecord) (recordPayload, bool) {
-	var p recordPayload
-	if json.Unmarshal(rec.Payload, &p) != nil || p.ModuleID == "" || p.Collection == "" || p.ID == "" {
-		return p, false
-	}
-	return p, store.ModuleRecordSyncID(p.ModuleID, p.Collection, p.ID) == rec.EntityID
+func validRecordPayload(p moduleRecordPayload, entityID string) bool {
+	return p.ModuleID != "" && p.Collection != "" && p.ID != "" &&
+		store.ModuleRecordSyncID(p.ModuleID, p.Collection, p.ID) == entityID
 }
 
-func (p recordPayload) storeRecord(fieldHLCs map[string]string) store.ModuleRecord {
-	return store.ModuleRecord{
-		ModuleID:     p.ModuleID,
-		Collection:   p.Collection,
-		RecordID:     p.ID,
-		Body:         p.Body,
-		Secrets:      p.Secrets,
-		ClearSecrets: !p.RedactedSecrets && len(p.Secrets) == 0,
-		FieldHLCs:    fieldHLCs,
-		IdxStr1:      p.IdxStr1,
-		IdxStr2:      p.IdxStr2,
-		IdxNum1:      p.IdxNum1,
-		SearchText:   p.SearchText,
-		CreatedAt:    p.CreatedAt,
+func toStoreRecord(p moduleRecordPayload, fieldHLCs map[string]string, updatedAt time.Time) store.ModuleRecord {
+	cleanHLCs := map[string]string{}
+	for k, v := range fieldHLCs {
+		if len(k) > 2 && k[:2] == "h:" {
+			continue
+		}
+		if k != metaGroupKey && v != "" {
+			cleanHLCs[k] = v
+		}
 	}
+	return store.ModuleRecord{
+		ModuleID:   p.ModuleID,
+		Collection: p.Collection,
+		ID:         p.ID,
+		Data:       p.Data,
+		Secrets:    p.Secrets,
+		IdxStr1:    p.IdxStr1,
+		IdxStr2:    p.IdxStr2,
+		IdxNum1:    p.IdxNum1,
+		SearchText: p.SearchText,
+		LocalOnly:  false,
+		FieldHLCs:  cleanHLCs,
+		CreatedAt:  p.CreatedAt,
+		UpdatedAt:  updatedAt,
+	}
+}
+
+func stampRemoteFieldHLCs(rem moduleRecordPayload, rec ChangeRecord) map[string]string {
+	remHashes, _ := topFieldHashes(rem)
+	out := map[string]string{}
+	for k, h := range remHashes {
+		v := rec.FieldHLCs[k]
+		if v == "" {
+			v = rec.HLC
+		}
+		out[k] = v
+		out["h:"+k] = h
+	}
+	return out
 }
 
 func (a *RecordsAdapter) ApplyRemote(_ context.Context, rec ChangeRecord, base *store.SyncState, opts ApplyOpts) (ApplyResult, error) {
 	if rec.EntityType != "record" {
-		return ApplyResult{}, nil
+		return ApplyResult{Applied: false}, nil
 	}
-	var pl recordPayload
+
+	var rem moduleRecordPayload
 	if !rec.Deleted {
-		var ok bool
-		if pl, ok = decodeRecordPayload(rec); !ok {
-			return ApplyResult{}, nil
+		if err := json.Unmarshal(rec.Payload, &rem); err != nil {
+			return ApplyResult{}, err
+		}
+		if !validRecordPayload(rem, rec.EntityID) {
+			return ApplyResult{Applied: false}, nil
 		}
 	}
-	local, err := a.st.FindModuleRecordBySyncID(rec.EntityID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return ApplyResult{}, err
+
+	var local *store.ModuleRecord
+	if !rec.Deleted {
+		r, err := a.st.GetModuleRecord(rem.ModuleID, rem.Collection, rem.ID, true)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return ApplyResult{}, err
+		}
+		local = r
+	} else {
+		r, err := a.st.FindModuleRecordBySyncID(rec.EntityID, true)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return ApplyResult{}, err
+		}
+		local = r
 	}
 
-	if rec.Deleted || local == nil {
-		// Presence decisions (delete vs edit, re-create after a local delete) follow the standard
-		// three-way LWW with edit-wins-over-delete.
-		return ApplyStandardLWW(LWWEntitySpec{
-			Module:     RecordsModule,
-			EntityType: "record",
-			Rec:        rec,
-			Base:       base,
-			Opts:       opts,
-			LoadLocal: func() (bool, string, json.RawMessage, string, error) {
-				if local == nil {
-					return false, "", nil, "", nil
-				}
-				cr := a.export(*local, opts.IncludeCredentials)
-				return true, cr.Hash, cr.Payload, local.ModuleID + "/" + local.Collection + "/" + local.RecordID, nil
-			},
-			RemoteLabel: func() string { return pl.ModuleID + "/" + pl.Collection + "/" + pl.ID },
-			ApplyRemote: func() (bool, error) {
-				return true, a.st.SyncApplyModuleRecord(pl.storeRecord(rec.FieldHLCs), opts.IncludeCredentials && !pl.RedactedSecrets)
-			},
-			DeleteLocal: func() error {
-				return a.st.SyncDeleteModuleRecord(local.ModuleID, local.Collection, local.RecordID)
-			},
-		})
+	// Never clobber a machine-local collection entry.
+	if local != nil && local.LocalOnly {
+		return ApplyResult{Applied: false}, nil
 	}
 
-	before := a.export(*local, opts.IncludeCredentials)
-	if before.Hash == rec.Hash {
-		return ApplyResult{Applied: true, NewHash: rec.Hash, NewHLC: rec.HLC, NewFieldHLCs: before.FieldHLCs}, nil
+	var localRaw json.RawMessage
+	var localHash, label string
+	if local != nil {
+		exp := a.exportOne(*local, opts.IncludeCredentials && !rem.RedactedSecrets)
+		localRaw = exp.Payload
+		localHash = exp.Hash
+		label = local.ModuleID + "/" + local.Collection + "/" + local.ID
+	} else if !rec.Deleted {
+		label = rem.ModuleID + "/" + rem.Collection + "/" + rem.ID
+	} else {
+		label = "record/" + rec.EntityID
 	}
-	// Both sides hold the record: merge field by field (newer field HLC wins).
-	if err := a.st.SyncApplyModuleRecord(pl.storeRecord(rec.FieldHLCs), opts.IncludeCredentials && !pl.RedactedSecrets); err != nil {
-		return ApplyResult{}, err
+
+	dec := DecideEntity(DecideInput{
+		Rec:           rec,
+		Base:          base,
+		LocalExists:   local != nil,
+		LocalHash:     localHash,
+		LocalDeviceID: opts.LocalDeviceID,
+		SupportsMerge: true,
+	})
+
+	switch dec.Kind {
+	case DecisionSkip:
+		return ApplyResult{Applied: false}, nil
+
+	case DecisionConverge:
+		h := rec.Hash
+		if rec.Deleted {
+			h = "deleted"
+		}
+		return ApplyResult{Applied: true, NewHash: h, NewHLC: dec.BestHLC}, nil
+
+	case DecisionDeleteLocal:
+		if local != nil {
+			if err := a.st.SyncDeleteModuleRecord(local.ModuleID, local.Collection, local.ID); err != nil {
+				return ApplyResult{}, err
+			}
+		}
+		return ApplyResult{Applied: true, NewHash: "deleted", NewHLC: rec.HLC, NotifyChange: true}, nil
+
+	case DecisionKeepLocal:
+		var conf *store.SyncConflict
+		if dec.Conflict {
+			conf = NewConflictRecord(ConflictBuildParams{
+				Module: RecordsModule, EntityType: "record", EntityID: rec.EntityID,
+				Kind: dec.ConflictKind, Winner: "local", Label: label,
+				LocalPayload: localRaw, RemotePayload: rec.Payload,
+				LocalHLC: dec.LocalHLC, RemoteHLC: rec.HLC, RemoteDeviceName: rec.DeviceName,
+			})
+		}
+		baseHash := rec.Hash
+		if rec.Deleted {
+			baseHash = "deleted"
+		}
+		return ApplyResult{Applied: false, NeedsPush: true, NewHash: baseHash, NewHLC: rec.HLC, Conflict: conf}, nil
+
+	case DecisionApplyRemote:
+		newFields := stampRemoteFieldHLCs(rem, rec)
+		incCreds := opts.IncludeCredentials && !rem.RedactedSecrets
+		if err := a.st.SyncUpsertModuleRecord(toStoreRecord(rem, newFields, RecordTime(rec)), incCreds); err != nil {
+			return ApplyResult{}, err
+		}
+		var conf *store.SyncConflict
+		if dec.Conflict {
+			conf = NewConflictRecord(ConflictBuildParams{
+				Module: RecordsModule, EntityType: "record", EntityID: rec.EntityID,
+				Kind: dec.ConflictKind, Winner: "remote", Label: label,
+				LocalPayload: localRaw, RemotePayload: rec.Payload,
+				LocalHLC: dec.LocalHLC, RemoteHLC: rec.HLC, RemoteDeviceName: rec.DeviceName,
+			})
+		}
+		return ApplyResult{
+			Applied:      true,
+			NewHash:      rec.Hash,
+			NewHLC:       rec.HLC,
+			NewFieldHLCs: newFields,
+			Conflict:     conf,
+			NotifyChange: true,
+		}, nil
+
+	case DecisionMerge:
+		return a.mergeRecord(rec, rem, local, localRaw, label, base, dec, opts)
 	}
-	merged, err := a.st.GetModuleRecord(pl.ModuleID, pl.Collection, pl.ID)
+	return ApplyResult{Applied: false}, nil
+}
+
+// mergeRecord performs top-level JSON field-level three-way HLC merge between `local` and `rem`.
+func (a *RecordsAdapter) mergeRecord(
+	rec ChangeRecord,
+	rem moduleRecordPayload,
+	local *store.ModuleRecord,
+	localRaw json.RawMessage,
+	label string,
+	base *store.SyncState,
+	dec Decision,
+	opts ApplyOpts,
+) (ApplyResult, error) {
+	if local == nil {
+		newFields := stampRemoteFieldHLCs(rem, rec)
+		incCreds := opts.IncludeCredentials && !rem.RedactedSecrets
+		if err := a.st.SyncUpsertModuleRecord(toStoreRecord(rem, newFields, RecordTime(rec)), incCreds); err != nil {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{Applied: true, NewHash: rec.Hash, NewHLC: rec.HLC, NewFieldHLCs: newFields, NotifyChange: true}, nil
+	}
+
+	remHashes, remFields := topFieldHashes(rem)
+	locExp := a.exportOne(*local, opts.IncludeCredentials && !rem.RedactedSecrets)
+	var locPl moduleRecordPayload
+	_ = json.Unmarshal(locExp.Payload, &locPl)
+	locHashes, locFields := topFieldHashes(locPl)
+
+	allKeysMap := map[string]bool{}
+	for k := range remFields {
+		allKeysMap[k] = true
+	}
+	for k := range locFields {
+		allKeysMap[k] = true
+	}
+	allKeys := make([]string, 0, len(allKeysMap))
+	for k := range allKeysMap {
+		allKeys = append(allKeys, k)
+	}
+	sort.Strings(allKeys)
+
+	mergedMap := map[string]any{}
+	newFields := map[string]string{}
+	keptLocal := false
+	sameFieldCollided := false
+
+	resolveLocalFieldHLC := func(k string) string {
+		if v := local.FieldHLCs[k]; v != "" {
+			return v
+		}
+		if base != nil && !base.LocalDirty {
+			if v := base.FieldHLCs[k]; v != "" {
+				return v
+			}
+		}
+		return dec.LocalHLC
+	}
+
+	for _, k := range allKeys {
+		lh, lExists := locHashes[k]
+		rh, rExists := remHashes[k]
+		baseFieldHash := ""
+		if base != nil {
+			baseFieldHash = base.FieldHLCs["h:"+k]
+		}
+
+		remHLC := rec.FieldHLCs[k]
+		if remHLC == "" {
+			remHLC = rec.HLC
+		}
+		locHLC := resolveLocalFieldHLC(k)
+
+		if lExists && rExists && lh == rh {
+			var val any
+			_ = json.Unmarshal(remFields[k], &val)
+			mergedMap[k] = val
+			best := remHLC
+			if CompareHLC(locHLC, remHLC) > 0 {
+				best = locHLC
+			}
+			newFields[k] = best
+			newFields["h:"+k] = rh
+			continue
+		}
+
+		localChanged := base == nil || lh != baseFieldHash
+		remoteChanged := base == nil || rh != baseFieldHash
+
+		takeLocal := false
+		switch {
+		case localChanged && !remoteChanged:
+			takeLocal = true
+			keptLocal = true
+		case !localChanged && remoteChanged:
+			takeLocal = false
+		default:
+			// Both devices modified (or added/removed) the exact same top-level field concurrently.
+			sameFieldCollided = true
+			if CompareHLC(locHLC, remHLC) > 0 {
+				takeLocal = true
+				keptLocal = true
+			}
+		}
+
+		if takeLocal {
+			if lExists {
+				var val any
+				_ = json.Unmarshal(locFields[k], &val)
+				mergedMap[k] = val
+				newFields[k] = locHLC
+				newFields["h:"+k] = lh
+			}
+		} else {
+			if rExists {
+				var val any
+				_ = json.Unmarshal(remFields[k], &val)
+				mergedMap[k] = val
+				newFields[k] = remHLC
+				newFields["h:"+k] = rh
+			}
+		}
+	}
+
+	// Merge index metadata group (`__meta`).
+	merged := rem
+	if locHashes[metaGroupKey] != remHashes[metaGroupKey] {
+		baseMeta := ""
+		if base != nil {
+			baseMeta = base.FieldHLCs["h:"+metaGroupKey]
+		}
+		locMetaChanged := base == nil || locHashes[metaGroupKey] != baseMeta
+		remMetaChanged := base == nil || remHashes[metaGroupKey] != baseMeta
+		remMetaHLC := rec.FieldHLCs[metaGroupKey]
+		if remMetaHLC == "" {
+			remMetaHLC = rec.HLC
+		}
+		if (locMetaChanged && !remMetaChanged) || (locMetaChanged && remMetaChanged && CompareHLC(dec.LocalHLC, remMetaHLC) > 0) {
+			merged.IdxStr1 = locPl.IdxStr1
+			merged.IdxStr2 = locPl.IdxStr2
+			merged.IdxNum1 = locPl.IdxNum1
+			merged.SearchText = locPl.SearchText
+			keptLocal = true
+		}
+	}
+
+	// Merge sealed secrets group (`__secrets`) when credentials sync is enabled and remote is unredacted.
+	incCreds := opts.IncludeCredentials && !rem.RedactedSecrets
+	if incCreds && locHashes[secretsGroupKey] != remHashes[secretsGroupKey] {
+		baseSec := ""
+		if base != nil {
+			baseSec = base.FieldHLCs["h:"+secretsGroupKey]
+		}
+		locSecChanged := base == nil || baseSec == "" || locHashes[secretsGroupKey] != baseSec
+		remSecChanged := base == nil || baseSec == "" || remHashes[secretsGroupKey] != baseSec
+		remSecHLC := rec.FieldHLCs[secretsGroupKey]
+		if remSecHLC == "" {
+			remSecHLC = rec.HLC
+		}
+		locSecHLC := resolveLocalFieldHLC(secretsGroupKey)
+		if (locSecChanged && !remSecChanged) || (locSecChanged && remSecChanged && CompareHLC(locSecHLC, remSecHLC) > 0) {
+			merged.Secrets = locPl.Secrets
+			newFields[secretsGroupKey] = locSecHLC
+			keptLocal = true
+		} else {
+			newFields[secretsGroupKey] = remSecHLC
+		}
+	}
+
+	mergedData, err := json.Marshal(mergedMap)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	after := a.export(*merged, opts.IncludeCredentials)
+	normMerged, _, err := store.NormalizeJSONDocument(mergedData)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	merged.Data = normMerged
+	if local.CreatedAt.Before(merged.CreatedAt) && !local.CreatedAt.IsZero() {
+		merged.CreatedAt = local.CreatedAt.UTC().Truncate(time.Millisecond)
+	}
+
+	mergedHashes, _ := topFieldHashes(merged)
+	newFields["h:"+metaGroupKey] = mergedHashes[metaGroupKey]
+	if newFields[metaGroupKey] == "" {
+		newFields[metaGroupKey] = dec.BestHLC
+	}
+	if sh, ok := mergedHashes[secretsGroupKey]; ok {
+		newFields["h:"+secretsGroupKey] = sh
+		if newFields[secretsGroupKey] == "" {
+			newFields[secretsGroupKey] = dec.BestHLC
+		}
+	}
+
+	if err := a.st.SyncUpsertModuleRecord(toStoreRecord(merged, newFields, time.Now().UTC()), incCreds); err != nil {
+		return ApplyResult{}, err
+	}
+
+	var conf *store.SyncConflict
+	if sameFieldCollided {
+		winner := "remote"
+		if keptLocal {
+			winner = "local"
+		}
+		conf = NewConflictRecord(ConflictBuildParams{
+			Module: RecordsModule, EntityType: "record", EntityID: rec.EntityID,
+			Kind: "field_conflict", Winner: winner, Label: label,
+			LocalPayload: localRaw, RemotePayload: rec.Payload,
+			LocalHLC: dec.LocalHLC, RemoteHLC: rec.HLC, RemoteDeviceName: rec.DeviceName,
+		})
+	}
+
+	mergedHash, _ := CanonicalHash(merged)
+	needsPush := mergedHash != rec.Hash
+	hash := mergedHash
+	if needsPush {
+		hash = rec.Hash
+	}
 	return ApplyResult{
 		Applied:      true,
-		NeedsPush:    after.Hash != rec.Hash,
-		NewHash:      rec.Hash,
-		NewHLC:       rec.HLC,
-		NewFieldHLCs: after.FieldHLCs,
-		NotifyChange: after.Hash != before.Hash,
+		NeedsPush:    needsPush,
+		NewHash:      hash,
+		NewHLC:       dec.BestHLC,
+		NewFieldHLCs: newFields,
+		Conflict:     conf,
+		NotifyChange: true,
 	}, nil
 }
 
-// ApplyConflictPayload applies the side the user picked in the Conflict Center as a local change.
 func (a *RecordsAdapter) ApplyConflictPayload(_ context.Context, entityType, entityID string, payload json.RawMessage, deleted bool, opts ApplyOpts) error {
 	if entityType != "record" {
 		return nil
 	}
 	if deleted {
-		if cur, err := a.st.FindModuleRecordBySyncID(entityID); err == nil {
-			_ = a.st.SyncDeleteModuleRecord(cur.ModuleID, cur.Collection, cur.RecordID)
+		if cur, err := a.st.FindModuleRecordBySyncID(entityID, false); err == nil && cur != nil {
+			_ = a.st.SyncDeleteModuleRecord(cur.ModuleID, cur.Collection, cur.ID)
 		}
-		return a.st.RecordSyncChange(RecordsModule, "record", entityID, true)
+		a.st.RecordSyncChange(RecordsModule, "record", entityID, true)
+		return nil
 	}
-	p, ok := decodeRecordPayload(ChangeRecord{EntityID: entityID, Payload: payload})
-	if !ok {
-		return errors.New("invalid module record payload")
-	}
-	if err := a.replace(p, nil, opts); err != nil {
+	var p moduleRecordPayload
+	if err := json.Unmarshal(payload, &p); err != nil {
 		return err
 	}
-	return a.st.RecordSyncChange(RecordsModule, "record", entityID, false)
-}
-
-func (a *RecordsAdapter) replace(p recordPayload, fieldHLCs map[string]string, opts ApplyOpts) error {
-	if err := a.st.SyncDeleteModuleRecord(p.ModuleID, p.Collection, p.ID); err != nil {
+	if err := a.st.SyncUpsertModuleRecord(toStoreRecord(p, nil, time.Now().UTC()), opts.IncludeCredentials && !p.RedactedSecrets); err != nil {
 		return err
 	}
-	return a.st.SyncApplyModuleRecord(p.storeRecord(fieldHLCs), opts.IncludeCredentials && !p.RedactedSecrets)
+	a.st.RecordSyncChange(RecordsModule, "record", store.ModuleRecordSyncID(p.ModuleID, p.Collection, p.ID), false)
+	return nil
 }
 
-// RestoreSnapshot rolls synced records back to the snapshot: listed records are rewritten as they
-// were, synced records created afterwards are removed (local-only records are untouched).
 func (a *RecordsAdapter) RestoreSnapshot(_ context.Context, records []ChangeRecord, opts ApplyOpts) (RestoreResult, error) {
 	var res RestoreResult
-	keep := map[string]bool{}
+	keepSyncIDs := map[string]bool{}
 	for _, rec := range records {
 		if rec.Deleted || rec.EntityType != "record" {
 			continue
 		}
-		p, ok := decodeRecordPayload(rec)
-		if !ok {
+		var p moduleRecordPayload
+		if json.Unmarshal(rec.Payload, &p) != nil || !validRecordPayload(p, rec.EntityID) {
 			res.Skipped++
 			continue
 		}
-		if err := a.replace(p, rec.FieldHLCs, opts); err != nil {
+		incCreds := opts.IncludeCredentials && !p.RedactedSecrets
+		if err := a.st.SyncUpsertModuleRecord(toStoreRecord(p, rec.FieldHLCs, RecordTime(rec)), incCreds); err != nil {
 			res.Warnings = append(res.Warnings, "恢复结构化记录 "+p.ModuleID+"/"+p.Collection+"/"+p.ID+" 失败："+err.Error())
 			continue
 		}
-		keep[rec.EntityID] = true
+		keepSyncIDs[rec.EntityID] = true
 		res.Restored++
 	}
-	existing, err := a.st.ListSyncedModuleRecords()
-	if err != nil {
-		return res, err
-	}
-	for _, r := range existing {
-		if !keep[store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.RecordID)] {
-			_ = a.st.SyncDeleteModuleRecord(r.ModuleID, r.Collection, r.RecordID)
+	// Prune synced (non-local_only) records created after the snapshot so rollback restores exact state.
+	if existing, err := a.st.ListSyncedModuleRecords(); err == nil {
+		for _, r := range existing {
+			sid := store.ModuleRecordSyncID(r.ModuleID, r.Collection, r.ID)
+			if !keepSyncIDs[sid] {
+				_ = a.st.SyncDeleteModuleRecord(r.ModuleID, r.Collection, r.ID)
+			}
 		}
 	}
 	return res, nil

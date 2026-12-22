@@ -278,7 +278,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
   const [secondsLeft, setSecondsLeft] = useState(25 * 60)
   const [running, setRunning] = useState(false)
   const [searchQ, setSearchQ] = useState('')
-  const [sessions, setSessions] = useState<{ record_id: string; body: FocusSessionBody; updated_at: string }[]>([])
+  const [sessions, setSessions] = useState<{ id: string; data: FocusSessionBody; updated_at: string }[]>([])
 
   useEffect(() => {
     const fn = (next: string) => setTopic(next)
@@ -293,7 +293,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
       const list = await ctx.collection<FocusSessionBody>('sessions').list({
         q: qText.trim() || undefined,
       })
-      setSessions(list)
+      setSessions(list.items)
     },
     [ctx, searchQ],
   )
@@ -533,7 +533,7 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {sessions.map((s) => (
                 <div
-                  key={s.record_id}
+                  key={s.id}
                   style={{
                     padding: '10px 12px',
                     borderRadius: 'var(--radius-md)',
@@ -542,11 +542,11 @@ function PomodoroPage({ ctx }: { ctx: WorkbenchModuleContext }) {
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>{s.body?.topic}</span>
-                    <Pill tone="ok" label={`${s.body?.minutes || 25} 分钟`} />
+                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>{s.data?.topic}</span>
+                    <Pill tone="ok" label={`${s.data?.minutes || 25} 分钟`} />
                   </div>
-                  {s.body?.note && (
-                    <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 4 }}>{s.body.note}</div>
+                  {s.data?.note && (
+                    <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 4 }}>{s.data.note}</div>
                   )}
                 </div>
               ))}
