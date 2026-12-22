@@ -31,9 +31,24 @@ import (
 type Option func(*options)
 
 type options struct {
-	parentPID     int
-	masterKeyFD   int
-	extraBlocks   []module.HomeBlockSpec
+	parentPID   int
+	masterKeyFD int
+	extraBlocks []module.HomeBlockSpec
+	workspace   func(a *App) module.Module
+
+	// Host-provided services (see WithExistingStore and friends).
+	existingStore *store.Store
+	bus           *events.Bus
+	caps          *features.Capabilities
+	activityStore activity.Store
+	aiService     *ai.Service
+	featureReg    *features.Registry
+	brokerSvc     *broker.Broker
+	auth          core.AuthProvider
+	originGuard   func(http.Handler) http.Handler
+	healthExt     func(map[string]any)
+	idempotency   core.IdempotencyStore
+	noRecords     bool
 	beforeMigrate func(moduleID string, db *sql.DB) error
 	noSync        bool
 	syncMeta      []syncer.ModuleMeta
@@ -121,6 +136,80 @@ func WithActivitySetup(fn func(*activity.Hub)) Option {
 	return func(o *options) { o.activitySetup = fn }
 }
 
+// WithExistingStore runs the App on a store the host already opened (and owns): the App then takes
+// no data-directory lock, loads no master key and never closes the store. The host keeps its own
+// bootstrap (lock, key, schema checks) and its own schema version; use WithHealthExtender to report it.
+func WithExistingStore(st *store.Store) Option {
+	return func(o *options) { o.existingStore = st }
+}
+
+// WithBus uses the host's event bus (so services the host built before New share it).
+func WithBus(bus *events.Bus) Option {
+	return func(o *options) { o.bus = bus }
+}
+
+// WithCapabilities uses the host's capability registry (host-specific capabilities and wording).
+func WithCapabilities(c *features.Capabilities) Option {
+	return func(o *options) { o.caps = c }
+}
+
+// WithActivityStore persists the activity feed in the host's table instead of activity_events.
+func WithActivityStore(st activity.Store) Option {
+	return func(o *options) { o.activityStore = st }
+}
+
+// WithAIService uses the host's AI service (e.g. over its own settings storage); the App registers
+// it as a module and App.AI() returns it.
+func WithAIService(svc *ai.Service) Option {
+	return func(o *options) { o.aiService = svc }
+}
+
+// WithFeatureRegistry uses the host's per-device feature registry (instead of WithFeatures): the
+// core serves /api/features from it and gates modules by it.
+func WithFeatureRegistry(reg *features.Registry) Option {
+	return func(o *options) { o.featureReg = reg }
+}
+
+// WithBroker uses the host's capability broker (e.g. with its own module-enabled mapping and host
+// capability checks) instead of a default one.
+func WithBroker(b *broker.Broker) Option {
+	return func(o *options) { o.brokerSvc = b }
+}
+
+// WithAuthProvider replaces the kernel's panel authentication (see core.AuthProvider).
+func WithAuthProvider(p core.AuthProvider) Option {
+	return func(o *options) { o.auth = p }
+}
+
+// WithOriginPolicy replaces the kernel's Host header / same-origin guard (e.g. to admit opaque-origin
+// embeds, answer CORS for browser extensions, or word the refusals differently).
+func WithOriginPolicy(mw func(http.Handler) http.Handler) Option {
+	return func(o *options) { o.originGuard = mw }
+}
+
+// WithHealthExtender adjusts the unauthenticated /api/health body.
+func WithHealthExtender(fn func(body map[string]any)) Option {
+	return func(o *options) { o.healthExt = fn }
+}
+
+// WithIdempotencyStore enables the Idempotency-Key middleware on /api with the given store.
+func WithIdempotencyStore(st core.IdempotencyStore) Option {
+	return func(o *options) { o.idempotency = st }
+}
+
+// WithoutKernelRecords drops the kernel structured records API (/collections/v1/*) and module data
+// service, for hosts with their own records storage.
+func WithoutKernelRecords() Option {
+	return func(o *options) { o.noRecords = true }
+}
+
+// WithWorkspace replaces the default home engine (workspace.Engine) with the host's own module
+// serving /api/workspace/*, typically a workspace.Home with an explicit catalog. The factory runs
+// once when the handler is built, after Register, so it can read App.Extensions(), Features(), etc.
+func WithWorkspace(factory func(a *App) module.Module) Option {
+	return func(o *options) { o.workspace = factory }
+}
+
 func WithExtraHomeBlocks(blocks ...module.HomeBlockSpec) Option {
 	return func(o *options) { o.extraBlocks = append(o.extraBlocks, blocks...) }
 }
@@ -161,52 +250,29 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	lock, holder, err := datadir.Acquire(resolved.DataDir, resolved.LockFileName, datadir.Holder{
-		AppID:   resolved.AppID,
-		PID:     os.Getpid(),
-		Addr:    resolved.ListenAddr,
-		Version: resolved.Version,
-	})
-	if errors.Is(err, datadir.ErrLocked) {
-		if holder != nil {
-			return nil, fmt.Errorf("%w (app=%s, pid=%d, addr=http://%s)", err, resolved.AppID, holder.PID, holder.Addr)
-		}
+	var (
+		lock *datadir.Lock
+		cip  *crypto.Cipher
+		st   *store.Store
+	)
+	if o.existingStore != nil {
+		st, cip = o.existingStore, o.existingStore.Cipher()
+	} else if lock, cip, st, err = openOwnStore(resolved, o); err != nil {
 		return nil, err
-	}
-	if err != nil {
-		return nil, fmt.Errorf("lock data dir %s: %w", resolved.DataDir, err)
-	}
-
-	var cip *crypto.Cipher
-	if o.masterKeyFD >= 0 {
-		key, rerr := readSecretFD(o.masterKeyFD, 32)
-		if rerr == nil {
-			cip, rerr = crypto.FromKey(key)
-			clear(key)
-		}
-		if rerr != nil {
-			lock.Release()
-			return nil, fmt.Errorf("read master key from fd %d: %w", o.masterKeyFD, rerr)
-		}
-	} else {
-		cip, err = crypto.LoadOrCreate(resolved.KeyPath)
-		if err != nil {
-			lock.Release()
-			return nil, fmt.Errorf("init master key: %w", err)
-		}
-	}
-
-	st, err := store.Open(resolved.DBPath, cip)
-	if err != nil {
-		lock.Release()
-		return nil, fmt.Errorf("open kernel store: %w", err)
 	}
 	if o.beforeMigrate != nil {
 		st.SetBeforeMigrate(o.beforeMigrate)
 	}
 
-	bus := events.New()
-	hub := activity.New(activity.NewSQLStore(st.DB()), bus)
+	bus := o.bus
+	if bus == nil {
+		bus = events.New()
+	}
+	var actStore activity.Store = activity.NewSQLStore(st.DB())
+	if o.activityStore != nil {
+		actStore = o.activityStore
+	}
+	hub := activity.New(actStore, bus)
 	hub.Decorate = activity.EventFields
 	if o.activitySetup != nil {
 		o.activitySetup(hub)
@@ -224,29 +290,29 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	app.tokens = apitokens.New(st.DB())
 	app.tokens.Prefix = o.tokenPrefix
 	if err := app.tokens.Migrate(); err != nil {
-		st.Close()
-		lock.Release()
+		_ = app.Close()
 		return nil, fmt.Errorf("migrate api tokens: %w", err)
 	}
-	app.caps = features.NewCapabilities(resolved.IsServer(), resolved.AllowExec)
-	if len(o.featureCat) > 0 {
+	app.caps = o.caps
+	if app.caps == nil {
+		app.caps = features.NewCapabilities(resolved.IsServer(), resolved.AllowExec)
+	}
+	if o.featureReg != nil {
+		app.features = o.featureReg
+	} else if len(o.featureCat) > 0 {
 		app.features = features.New(features.NewKernelLocal(st), bus, o.featureCat...)
 	}
-	if !o.noAI {
+	if o.aiService != nil {
+		app.ai = o.aiService
+		app.mods = append(app.mods, app.ai)
+	} else if !o.noAI {
 		app.ai = ai.New(ai.NewKernelSettings(st))
 		app.mods = append(app.mods, app.ai)
 	}
-	app.broker = broker.New(
-		func(id string) bool {
-			if app.server == nil {
-				return true
-			}
-			return app.server.IsModuleEnabled(id)
-		},
-		func() bool {
-			return !resolved.IsServer() || resolved.AllowExec
-		},
-	)
+	app.broker = o.brokerSvc
+	if app.broker == nil {
+		app.broker = newDefaultBroker(app, resolved)
+	}
 	if !o.noExtensions {
 		ext := extensions.New(st, app.broker, bus, resolved.DataDir)
 		if err := ext.Migrate(); err != nil {
@@ -263,12 +329,73 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	return app, nil
 }
 
+func newDefaultBroker(app *App, resolved *ResolvedBrand) *broker.Broker {
+	return broker.New(
+		func(id string) bool {
+			if app.server == nil {
+				return true
+			}
+			return app.server.IsModuleEnabled(id)
+		},
+		func() bool {
+			return !resolved.IsServer() || resolved.AllowExec
+		},
+	)
+}
+
+// openOwnStore takes the data-directory lock, loads the master key and opens the kernel store.
+func openOwnStore(resolved *ResolvedBrand, o options) (lock *datadir.Lock, cip *crypto.Cipher, st *store.Store, err error) {
+	lock, holder, err := datadir.Acquire(resolved.DataDir, resolved.LockFileName, datadir.Holder{
+		AppID:   resolved.AppID,
+		PID:     os.Getpid(),
+		Addr:    resolved.ListenAddr,
+		Version: resolved.Version,
+	})
+	if errors.Is(err, datadir.ErrLocked) {
+		if holder != nil {
+			return nil, nil, nil, fmt.Errorf("%w (app=%s, pid=%d, addr=http://%s)", err, resolved.AppID, holder.PID, holder.Addr)
+		}
+		return nil, nil, nil, err
+	}
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("lock data dir %s: %w", resolved.DataDir, err)
+	}
+
+	if o.masterKeyFD >= 0 {
+		key, rerr := readSecretFD(o.masterKeyFD, 32)
+		if rerr == nil {
+			cip, rerr = crypto.FromKey(key)
+			clear(key)
+		}
+		if rerr != nil {
+			lock.Release()
+			return nil, nil, nil, fmt.Errorf("read master key from fd %d: %w", o.masterKeyFD, rerr)
+		}
+	} else {
+		cip, err = crypto.LoadOrCreate(resolved.KeyPath)
+		if err != nil {
+			lock.Release()
+			return nil, nil, nil, fmt.Errorf("init master key: %w", err)
+		}
+	}
+
+	st, err = store.Open(resolved.DBPath, cip)
+	if err != nil {
+		lock.Release()
+		return nil, nil, nil, fmt.Errorf("open kernel store: %w", err)
+	}
+	return lock, cip, st, nil
+}
+
 func (a *App) Brand() *ResolvedBrand   { return a.brand }
 func (a *App) DB() *sql.DB             { return a.store.DB() }
 func (a *App) Store() *store.Store     { return a.store }
 func (a *App) Cipher() *crypto.Cipher  { return a.cipher }
 func (a *App) Events() *events.Bus     { return a.bus }
 func (a *App) Activity() *activity.Hub { return a.activity }
+
+// Bus returns the event bus shared by the kernel services and modules.
+func (a *App) Bus() *events.Bus { return a.bus }
 
 // AI returns the shared AI service (nil with WithoutAI). Register extra providers on it before
 // Run, e.g. github.com/tp-life/workbench/ai/anthropic.Register(app.AI()).
@@ -328,17 +455,24 @@ func (a *App) Register(mods ...module.Module) error {
 // BuildHandler finalizes the Workspace Home Engine and returns the root HTTP handler (useful for httptest).
 func (a *App) BuildHandler() http.Handler {
 	if a.server == nil {
-		ws := workspace.New(a.store, func(id string) bool {
-			if a.server == nil {
-				return true
+		var ws module.Module
+		if a.opts.workspace != nil {
+			ws = a.opts.workspace(a)
+		} else {
+			eng := workspace.New(a.store, func(id string) bool {
+				if a.server == nil {
+					return true
+				}
+				return a.server.IsModuleEnabled(id)
+			}, a.mods...)
+			if len(a.opts.extraBlocks) > 0 {
+				eng.SetExtraBlocks(a.opts.extraBlocks...)
 			}
-			return a.server.IsModuleEnabled(id)
-		}, a.mods...)
-		if len(a.opts.extraBlocks) > 0 {
-			ws.SetExtraBlocks(a.opts.extraBlocks...)
-		}
-		if a.ext != nil {
-			ws.DynamicBlocks = a.ext.VisibleWidgets
+			if a.ext != nil {
+				eng.DynamicBlocks = a.ext.VisibleWidgets
+				eng.DynamicPages = a.ext.VisiblePages
+			}
+			ws = eng
 		}
 		mods := a.mods
 		if !a.opts.noSync {
@@ -369,6 +503,15 @@ func (a *App) BuildHandler() http.Handler {
 		srv.Capabilities = a.caps
 		srv.Features = a.features
 		srv.Extensions = a.ext
+		srv.Auth = a.opts.auth
+		srv.OriginGuard = a.opts.originGuard
+		srv.HealthExtender = a.opts.healthExt
+		if a.opts.idempotency != nil {
+			srv.Idempotency = a.opts.idempotency
+		}
+		if a.opts.noRecords {
+			srv.NoRecords, srv.Blobs = true, nil
+		}
 		rules := append([]features.CapRule(nil), a.opts.capRules...)
 		for _, m := range a.mods {
 			if sp, ok := m.(apitokens.ScopeProvider); ok {
@@ -457,10 +600,10 @@ func (a *App) Close() error {
 		a.bus.Close()
 	}
 	var err error
-	if a.store != nil {
+	if a.store != nil && a.opts.existingStore == nil {
 		err = a.store.Close()
-		a.store = nil
 	}
+	a.store = nil
 	if a.dirLock != nil {
 		a.dirLock.Release()
 		a.dirLock = nil

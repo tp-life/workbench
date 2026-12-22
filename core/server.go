@@ -33,7 +33,6 @@ import (
 	"github.com/tp-life/workbench/moduledata"
 	"github.com/tp-life/workbench/store"
 	"github.com/tp-life/workbench/webui"
-	"github.com/tp-life/workbench/workspace"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -65,7 +64,8 @@ type Server struct {
 	Broker         *broker.Broker
 	Blobs          *moduledata.Service
 	Extensions     *extensions.Host
-	Workspace      *workspace.Engine
+	// Workspace serves /api/workspace/* (workspace.Engine, workspace.Home or a host module).
+	Workspace module.Module
 	// Activity, when set, serves the live layer (/events/stream, /tasks, /activity*) — normally
 	// the workbench/activity hub. Nil keeps the minimal Bus.ServeSSE stream and activity list.
 	Activity interface{ Mount(r chi.Router) }
@@ -81,6 +81,16 @@ type Server struct {
 	// capability gate).
 	APIMiddleware []func(http.Handler) http.Handler
 	Modules       []module.Module
+	// Auth, when set, replaces the built-in panel password/session authentication.
+	Auth AuthProvider
+	// OriginGuard, when set, replaces the built-in Host header / same-origin guard middleware.
+	OriginGuard func(http.Handler) http.Handler
+	// HealthExtender adjusts the unauthenticated /api/health body (host schema version, fields a
+	// desktop shell needs to attach to a running process, …).
+	HealthExtender func(body map[string]any)
+	// NoRecords drops the kernel structured records API (/collections/v1/*) for hosts that keep their
+	// own records storage (set Blobs to nil as well).
+	NoRecords bool
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
@@ -89,7 +99,7 @@ type Server struct {
 	disabledMods map[string]bool
 }
 
-func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, ws *workspace.Engine, mods ...module.Module) *Server {
+func New(brand BrandInfo, st *store.Store, bus *events.Bus, brk *broker.Broker, ws module.Module, mods ...module.Module) *Server {
 	s := &Server{
 		Brand:        brand,
 		Store:        st,
@@ -122,6 +132,9 @@ func (s *Server) IsModuleEnabled(id string) bool {
 // PrepareSetup generates a one-time setup token when authentication is required (server profile or
 // non-loopback listen) and no panel password has been configured yet.
 func (s *Server) PrepareSetup() string {
+	if s.Auth != nil {
+		return s.Auth.PrepareSetup()
+	}
 	if !s.Brand.RequireAuth {
 		return ""
 	}
@@ -142,14 +155,22 @@ func (s *Server) PrepareSetup() string {
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(s.hostAndOriginGuard)
+	if s.OriginGuard != nil {
+		r.Use(s.OriginGuard)
+	} else {
+		r.Use(s.hostAndOriginGuard)
+	}
 
 	// Unauthenticated bootstrap endpoints: /api/health, /api/brand, /api/auth/status, /api/auth/login, /sdk/dashbord-embed-sdk.js
 	r.Get("/api/health", s.handleHealth)
 	r.Get("/api/brand", s.handleBrand)
-	r.Get("/api/auth/status", s.handleAuthStatus)
-	r.Post("/api/auth/login", s.handleAuthLogin)
-	r.Post("/api/auth/logout", s.handleAuthLogout)
+	if s.Auth != nil {
+		s.Auth.MountPublic(r)
+	} else {
+		r.Get("/api/auth/status", s.handleAuthStatus)
+		r.Post("/api/auth/login", s.handleAuthLogin)
+		r.Post("/api/auth/logout", s.handleAuthLogout)
+	}
 	if s.Extensions == nil {
 		// The connector host serves the embed SDK itself (MountRoot).
 		r.Get(connectors.EmbedSDKPath, connectors.ServeEmbedSDK)
@@ -164,6 +185,9 @@ func (s *Server) Router() http.Handler {
 		}
 		for _, mw := range s.APIMiddleware {
 			r.Use(mw)
+		}
+		if s.Auth != nil {
+			s.Auth.Mount(r)
 		}
 		if s.Tokens != nil {
 			s.Tokens.Mount(r)
@@ -203,12 +227,14 @@ func (s *Server) Router() http.Handler {
 		}
 
 		// Tier 2 structured sync collections HTTP API
-		r.Route("/collections/v1/{moduleID}/{collection}", func(r chi.Router) {
-			r.Get("/", s.handleQueryCollection)
-			r.Get("/{recordID}", s.handleGetRecord)
-			r.Put("/{recordID}", s.handlePutRecord)
-			r.Delete("/{recordID}", s.handleDeleteRecord)
-		})
+		if !s.NoRecords {
+			r.Route("/collections/v1/{moduleID}/{collection}", func(r chi.Router) {
+				r.Get("/", s.handleQueryCollection)
+				r.Get("/{recordID}", s.handleGetRecord)
+				r.Put("/{recordID}", s.handlePutRecord)
+				r.Delete("/{recordID}", s.handleDeleteRecord)
+			})
+		}
 
 		for _, m := range s.Modules {
 			if m.ID() == "workspace" {
@@ -236,6 +262,12 @@ func (s *Server) Router() http.Handler {
 	}
 
 	r.Handle("/*", webui.Handler(s.WebFS))
+	// Modules that call back into the API in-process (e.g. plugin host routes) get the final router.
+	for _, m := range s.Modules {
+		if a, ok := m.(module.APIHandlerAware); ok {
+			a.SetAPIHandler(r)
+		}
+	}
 	return r
 }
 
@@ -298,6 +330,10 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Auth != nil && s.Auth.Admit(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// A scoped API token opens only the routes of its scopes and never falls back to the session.
 		if s.Tokens != nil {
 			if tok := s.Tokens.FromRequest(r); tok != "" {
@@ -306,6 +342,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				}
 				return
 			}
+		}
+		if s.Auth != nil {
+			if s.Auth.Authenticated(r) {
+				next.ServeHTTP(w, r)
+			} else {
+				s.Auth.Deny(w, r)
+			}
+			return
 		}
 		if !s.isAuthenticated(r) {
 			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]any{
@@ -331,6 +375,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		if !s.Brand.RequireAuth && s.Brand.Profile != "server" {
 			body["data_dir"] = s.Brand.DataDir
 		}
+	}
+	if s.HealthExtender != nil {
+		s.HealthExtender(body)
 	}
 	httpx.WriteJSON(w, http.StatusOK, body)
 }
@@ -445,10 +492,11 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleHostInfo(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHostInfo(w http.ResponseWriter, r *http.Request) {
 	hostname, _ := os.Hostname()
 	now := time.Now()
 	zone, offset := now.Zone()
+	ip := net.ParseIP(ClientIP(r, s.TrustedProxies))
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"app_id":           s.Brand.AppID,
 		"app_name":         s.Brand.AppName,
@@ -461,6 +509,9 @@ func (s *Server) handleHostInfo(w http.ResponseWriter, _ *http.Request) {
 		"tz_abbr":          zone,
 		"tz_offset_minute": offset / 60,
 		"extensions":       s.Extensions != nil,
+		"secure":           IsSecureRequest(r, s.TrustedProxies),
+		// local_client: the browser runs on this machine, so "本机" and loopback links make sense.
+		"local_client": ip != nil && ip.IsLoopback(),
 	})
 }
 
@@ -478,6 +529,9 @@ func (s *Server) handleListModules(w http.ResponseWriter, _ *http.Request) {
 			man.State = "disabled"
 		}
 		manifests = append(manifests, man)
+		if p, ok := m.(module.ManifestProvider); ok {
+			manifests = append(manifests, p.Manifests()...)
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"modules":   ids,

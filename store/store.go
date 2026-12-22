@@ -712,6 +712,43 @@ func (s *Store) SyncSaveWorkbenchLayout(l WorkbenchLayout) error {
 	return s.SyncPutSetting("workbench_layout", string(raw))
 }
 
+// GetSidebarOrder returns the saved module rail order and overflow set (Order/Hidden only).
+func (s *Store) GetSidebarOrder() (WorkbenchLayout, error) {
+	raw, ok, err := s.GetSetting("sidebar_order")
+	if err != nil || !ok || raw == "" {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, err
+	}
+	var l WorkbenchLayout
+	if err := json.Unmarshal([]byte(raw), &l); err != nil {
+		return WorkbenchLayout{Order: []string{}, Hidden: []string{}}, nil
+	}
+	if l.Order == nil {
+		l.Order = []string{}
+	}
+	if l.Hidden == nil {
+		l.Hidden = []string{}
+	}
+	return l, nil
+}
+
+// SaveSidebarOrder stores the module rail order and queues the ("preferences", "pref",
+// "sidebar_order") sync change.
+func (s *Store) SaveSidebarOrder(l WorkbenchLayout) error {
+	if err := s.SyncSaveSidebarOrder(l); err != nil {
+		return err
+	}
+	return s.RecordSyncChange("preferences", "pref", "sidebar_order", false)
+}
+
+// SyncSaveSidebarOrder stores the module rail order without emitting to sync_outbox (sync apply path).
+func (s *Store) SyncSaveSidebarOrder(l WorkbenchLayout) error {
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return s.SyncPutSetting("sidebar_order", string(raw))
+}
+
 func (s *Store) AppendActivity(evType, source, severity, summary, detail, linkJSON string) error {
 	if severity == "" {
 		severity = "info"

@@ -47,7 +47,9 @@ type Engine struct {
 	// widgets "plugin:<id>:<widget>", external connector widgets "connector:<id>:<widget>"); they
 	// are always visible, appended after the registered blocks in the default order.
 	DynamicBlocks func() []string
-	mu            sync.RWMutex
+	// DynamicPages returns the rail IDs of runtime extensions with a page (sidebar order).
+	DynamicPages func() []string
+	mu           sync.RWMutex
 }
 
 func New(st *store.Store, moduleEnabled func(id string) bool, mods ...module.Module) *Engine {
@@ -405,4 +407,55 @@ func (e *Engine) Mount(r chi.Router) {
 		arranged, _ := e.ArrangeLayout(merged)
 		httpx.WriteJSON(w, http.StatusOK, arranged)
 	})
+	r.Get("/workspace/sidebar", func(w http.ResponseWriter, _ *http.Request) {
+		saved, err := e.st.GetSidebarOrder()
+		if err != nil {
+			httpx.WriteErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		visible, _ := e.railModules()
+		httpx.WriteJSON(w, http.StatusOK, BuildSidebarState(saved, visible))
+	})
+	r.Put("/workspace/sidebar", func(w http.ResponseWriter, req *http.Request) {
+		var edit SidebarState
+		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 64<<10)).Decode(&edit); err != nil {
+			httpx.WriteErr(w, http.StatusBadRequest, err)
+			return
+		}
+		saved, err := e.st.GetSidebarOrder()
+		if err != nil {
+			httpx.WriteErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		visible, known := e.railModules()
+		merged := store.WorkbenchLayout{Order: []string{}, Hidden: []string{}}
+		if len(edit.Order) > 0 || len(edit.Hidden) > 0 {
+			merged = Merge(saved, Layout{Order: edit.Order, Hidden: edit.Hidden}, visible, known)
+		}
+		if err := e.st.SaveSidebarOrder(merged); err != nil {
+			httpx.WriteErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, BuildSidebarState(merged, visible))
+	})
+}
+
+// railModules returns the rail IDs shown now (enabled non-system modules, then DynamicPages) and
+// every rail ID that can appear (disabled modules keep their saved slot).
+func (e *Engine) railModules() (visible, known []string) {
+	for _, m := range e.modules {
+		if m.ID() == "workspace" || module.Describe(m).Kind == module.KindSystem {
+			continue
+		}
+		known = append(known, m.ID())
+		if e.isEnabled(m.ID()) {
+			visible = append(visible, m.ID())
+		}
+	}
+	if e.DynamicPages != nil {
+		pages := e.DynamicPages()
+		visible = append(visible, pages...)
+		known = append(known, pages...)
+	}
+	return visible, known
 }

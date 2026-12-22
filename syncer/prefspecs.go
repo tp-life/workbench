@@ -65,3 +65,10 @@ func KernelLayoutPrefSpec(st *store.Store, order int) PrefEntitySpec {
 		func() bool { _, ok, _ := st.GetSetting("workbench_layout"); return ok },
 		st.GetWorkbenchLayout, st.SyncSaveWorkbenchLayout)
 }
+
+// KernelSidebarPrefSpec syncs the module rail order (app_settings["sidebar_order"]).
+func KernelSidebarPrefSpec(st *store.Store, order int) PrefEntitySpec {
+	return LayoutPrefSpec("sidebar_order", "侧栏固定与排序", order,
+		func() bool { _, ok, _ := st.GetSetting("sidebar_order"); return ok },
+		st.GetSidebarOrder, st.SyncSaveSidebarOrder)
+}

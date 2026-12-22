@@ -14,6 +14,7 @@ import (
 	"github.com/tp-life/workbench/features"
 	"github.com/tp-life/workbench/module"
 	"github.com/tp-life/workbench/syncer"
+	"github.com/tp-life/workbench/workspace"
 )
 
 func TestTwoBrandedAppsRunSimultaneouslyInIsolation(t *testing.T) {
@@ -438,5 +439,43 @@ func TestAppExtensionsMountedAndOptional(t *testing.T) {
 	_ = off.Store().DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name IN ('plugins','plugin_kv','dynamic_connectors')`).Scan(&n)
 	if n != 0 {
 		t.Fatalf("WithoutExtensions created %d extension tables", n)
+	}
+}
+
+// WithWorkspace swaps the default home engine for the host's module (here a workspace.Home with an
+// explicit order), which then serves /api/workspace/* including the rail order; the rail order is
+// a kernel preferences item.
+func TestAppWithWorkspaceAndSidebarPreference(t *testing.T) {
+	var built *workspace.Home
+	app, err := New(BrandConfig{AppID: "ws-test", AppName: "WsTest", DefaultAddr: "127.0.0.1:9609", DefaultDataDir: t.TempDir()},
+		WithWorkspace(func(a *App) module.Module {
+			built = workspace.NewHome(a.Store(), nil)
+			built.SetHomeOrder("alerts", "intro", "activity")
+			return built
+		}))
+	if err != nil {
+		t.Fatalf("new app: %v", err)
+	}
+	defer app.Close()
+	h := app.BuildHandler()
+	if built == nil {
+		t.Fatal("workspace factory not called")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9609/api/workspace/layout", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"intro"`) {
+		t.Fatalf("layout from host workspace: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9609/api/workspace/sidebar", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sidebar: %d %s", rec.Code, rec.Body.String())
+	}
+	found := false
+	for _, sp := range app.Preferences().Specs() {
+		found = found || sp.ID == "sidebar_order"
+	}
+	if !found {
+		t.Fatal("preferences adapter lacks sidebar_order")
 	}
 }

@@ -1,7 +1,11 @@
 package workspace
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -118,5 +122,37 @@ func TestDynamicBlocksArrangeAndPersist(t *testing.T) {
 	}
 	if !containsID(got.Hidden, "connector:tool:status") || got.Spans["plugin:pomo:mini"] != 12 || !containsID(got.Side, "plugin:pomo:mini") {
 		t.Fatalf("layout not kept: %+v", got)
+	}
+}
+
+// The default engine serves the rail order too: enabled modules then extension pages, with a
+// disabled module keeping its saved slot.
+func TestEngineSidebarOrder(t *testing.T) {
+	dir := t.TempDir()
+	cip, _ := crypto.LoadOrCreate(filepath.Join(dir, "master.key"))
+	st, _ := store.Open(filepath.Join(dir, "home.db"), cip)
+	defer st.Close()
+	enabled := map[string]bool{"alpha": true, "beta": true}
+	eng := New(st, func(id string) bool { return enabled[id] }, stubHomeMod{id: "alpha"}, stubHomeMod{id: "beta"})
+	eng.DynamicPages = func() []string { return []string{"pomo"} }
+	r := chi.NewRouter()
+	eng.Mount(r)
+	call := func(method, body string) SidebarState {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(method, "/workspace/sidebar", strings.NewReader(body)))
+		var out SidebarState
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	if got := strings.Join(call(http.MethodGet, "").Order, ","); got != "alpha,beta,pomo" {
+		t.Fatalf("default rail = %s", got)
+	}
+	call(http.MethodPut, `{"order":["pomo","beta","alpha"]}`)
+	enabled["beta"] = false
+	call(http.MethodPut, `{"order":["alpha","pomo"]}`)
+	enabled["beta"] = true
+	// beta returns right after pomo, its predecessor in the order saved before it was disabled.
+	if got := strings.Join(call(http.MethodGet, "").Order, ","); got != "alpha,pomo,beta" {
+		t.Fatalf("rail after toggle = %s", got)
 	}
 }

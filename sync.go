@@ -77,16 +77,18 @@ func (a *App) newSyncEngine() *syncer.Engine {
 const (
 	PrefOrderAI             = 40
 	PrefOrderLayout         = 70
+	PrefOrderSidebar        = 80
 	PrefOrderModuleSettings = 130
 )
 
 // Preferences returns the "preferences" sync adapter. It carries the kernel's own items — AI
-// settings, the home layout and module settings — and hosts Register more PrefEntitySpecs on it
+// settings, the home layout, the module rail order and module settings — and hosts Register more PrefEntitySpecs on it
 // before Run (a spec with the same ID replaces the kernel's).
 func (a *App) Preferences() *syncer.PreferencesAdapter {
 	if a.prefs == nil {
 		a.prefs = syncer.NewPreferencesAdapter(func(mod, et, id string, del bool) { _ = a.store.RecordSyncChange(mod, et, id, del) },
 			syncer.KernelLayoutPrefSpec(a.store, PrefOrderLayout),
+			syncer.KernelSidebarPrefSpec(a.store, PrefOrderSidebar),
 			core.ModuleSettingsPrefSpec(a.store, PrefOrderModuleSettings),
 		)
 		if a.ai != nil {
