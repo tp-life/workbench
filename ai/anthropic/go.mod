@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.15.0
-	github.com/tp-life/workbench v0.0.0
+	github.com/tp-life/workbench v0.2.0
 )
 
 require (
@@ -39,4 +39,5 @@ require (
 	modernc.org/sqlite v1.37.0 // indirect
 )
 
+// Local development and CI build against this checkout; consumers resolve the tagged v0.2.0.
 replace github.com/tp-life/workbench => ../..
