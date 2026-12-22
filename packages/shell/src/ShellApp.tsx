@@ -101,19 +101,17 @@ interface ModuleSummary {
   error?: string
 }
 
+// ActivityItem mirrors workbench/activity.Activity (GET /api/activity).
 interface ActivityItem {
-  id: number
-  type?: string
-  event_type?: string
-  source: string
+  seq: number
+  at: string
+  type: string
+  module: string
   severity: string
-  summary: string
+  title: string
   detail?: string
-  link?: string
-  link_json?: string
-  created_at: string
+  link?: RouteTarget
   read?: boolean
-  read_at?: string
 }
 
 function parseRouteHash(): RouteTarget {
@@ -1325,7 +1323,7 @@ function ShellInner({
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                               {activities.slice(0, 5).map((act) => (
                                 <div
-                                  key={act.id}
+                                  key={act.seq}
                                   style={{
                                     display: 'flex',
                                     alignItems: 'center',
@@ -1336,13 +1334,13 @@ function ShellInner({
                                   }}
                                 >
                                   <div>
-                                    <span style={{ fontWeight: 500 }}>{act.summary}</span>
+                                    <span style={{ fontWeight: 500 }}>{act.title}</span>
                                     <span style={{ color: 'var(--color-muted)', marginLeft: 8, fontSize: 12 }}>
-                                      [{act.source}]
+                                      [{act.module}]
                                     </span>
                                   </div>
                                   <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-subtle)' }}>
-                                    {new Date(act.created_at).toLocaleTimeString()}
+                                    {new Date(act.at).toLocaleTimeString()}
                                   </span>
                                 </div>
                               ))}
@@ -1579,7 +1577,7 @@ function ShellInner({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {activities.map((a) => (
               <div
-                key={a.id}
+                key={a.seq}
                 style={{
                   padding: '10px 12px',
                   borderRadius: 'var(--radius-md)',
@@ -1588,17 +1586,16 @@ function ShellInner({
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Pill tone={(a.severity as Tone) || 'info'} label={a.source} />
+                  <Pill tone={(a.severity as Tone) || 'info'} label={a.module} />
                   <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--color-muted)' }}>
-                    {new Date(a.created_at).toLocaleString()}
+                    {new Date(a.at).toLocaleString()}
                   </span>
                 </div>
-                <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.summary}</div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 6 }}>{a.title}</div>
                 {a.detail && <div style={{ fontSize: 12.5, color: 'var(--color-muted)', marginTop: 3 }}>{a.detail}</div>}
-                {(a.link_json || a.link) && (() => {
+                {a.link?.module && (() => {
                   try {
-                    const target = JSON.parse((a.link_json || a.link)!) as RouteTarget
-                    if (!target?.module) return null
+                    const target = a.link as RouteTarget
                     return (
                       <div style={{ marginTop: 8 }}>
                         <button

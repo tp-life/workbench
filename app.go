@@ -3,7 +3,6 @@ package workbench
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/tp-life/workbench/activity"
 	"github.com/tp-life/workbench/broker"
 	"github.com/tp-life/workbench/core"
 	"github.com/tp-life/workbench/crypto"
@@ -35,6 +35,7 @@ type options struct {
 	noSync        bool
 	syncMeta      []syncer.ModuleMeta
 	syncSetup     func(*syncer.Engine)
+	activitySetup func(*activity.Hub)
 }
 
 // WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
@@ -70,18 +71,25 @@ func WithMasterKeyFD(fd int) Option {
 }
 
 // WithExtraHomeBlocks registers declarative home blocks from a distro.json manifest.
+// WithActivitySetup customizes the activity hub before it starts (Persist policy, Decorate hook,
+// OnChange callback).
+func WithActivitySetup(fn func(*activity.Hub)) Option {
+	return func(o *options) { o.activitySetup = fn }
+}
+
 func WithExtraHomeBlocks(blocks ...module.HomeBlockSpec) Option {
 	return func(o *options) { o.extraBlocks = append(o.extraBlocks, blocks...) }
 }
 
 // App is an assembled, isolated Workbench Host Kernel instance ready to register modules and serve HTTP.
 type App struct {
-	brand   *ResolvedBrand
-	dirLock *datadir.Lock
-	cipher  *crypto.Cipher
-	store   *store.Store
-	bus     *events.Bus
-	broker  *broker.Broker
+	brand        *ResolvedBrand
+	dirLock      *datadir.Lock
+	cipher       *crypto.Cipher
+	store        *store.Store
+	bus          *events.Bus
+	activity     *activity.Hub
+	broker       *broker.Broker
 	mods         []module.Module
 	syncAdapters []syncer.Adapter
 	sync         *syncer.Engine
@@ -148,28 +156,20 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 	}
 
 	bus := events.New()
-	bus.Tap(func(ev events.Event) {
-		if !ev.Persist && ev.Summary == "" {
-			return
-		}
-		if ev.Persist {
-			linkStr := ""
-			if ev.Link != nil {
-				if b, jerr := json.Marshal(ev.Link); jerr == nil {
-					linkStr = string(b)
-				}
-			}
-			_ = st.AppendActivity(ev.Type, ev.Source, ev.Severity, ev.Summary, ev.Detail, linkStr)
-		}
-	})
+	hub := activity.New(activity.NewSQLStore(st.DB()), bus)
+	hub.Decorate = activity.EventFields
+	if o.activitySetup != nil {
+		o.activitySetup(hub)
+	}
 
 	app := &App{
-		brand:   resolved,
-		dirLock: lock,
-		cipher:  cip,
-		store:   st,
-		bus:     bus,
-		opts:    o,
+		brand:    resolved,
+		dirLock:  lock,
+		cipher:   cip,
+		store:    st,
+		bus:      bus,
+		activity: hub,
+		opts:     o,
 	}
 	app.broker = broker.New(
 		func(id string) bool {
@@ -190,10 +190,13 @@ func (a *App) DB() *sql.DB                  { return a.store.DB() }
 func (a *App) Store() *store.Store          { return a.store }
 func (a *App) Cipher() *crypto.Cipher       { return a.cipher }
 func (a *App) Events() *events.Bus          { return a.bus }
+func (a *App) Activity() *activity.Hub      { return a.activity }
 func (a *App) Broker() *broker.Broker       { return a.broker }
-func (a *App) Blobs() *moduledata.Service       { a.BuildHandler(); return a.server.Blobs }
-func (a *App) Extensions() *extensions.Host     { a.BuildHandler(); return a.server.Extensions }
-func (a *App) SyncAdapters() []syncer.Adapter   { return append([]syncer.Adapter(nil), a.syncAdapters...) }
+func (a *App) Blobs() *moduledata.Service   { a.BuildHandler(); return a.server.Blobs }
+func (a *App) Extensions() *extensions.Host { a.BuildHandler(); return a.server.Extensions }
+func (a *App) SyncAdapters() []syncer.Adapter {
+	return append([]syncer.Adapter(nil), a.syncAdapters...)
+}
 
 // Sync returns the multi-device sync engine (nil with WithoutSync). It finalizes module
 // registration: modules registered afterwards do not take part in sync.
@@ -261,6 +264,7 @@ func (a *App) BuildHandler() http.Handler {
 		srv.AllowedHosts = a.brand.AllowedHosts
 		srv.TrustedProxies = core.ParseTrustedProxies(a.brand.TrustedProxies)
 		srv.WebFS = a.brand.WebFS
+		srv.Activity = a.activity
 		a.server = srv
 	}
 	return a.server.Router()
@@ -279,6 +283,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	}
 
+	a.activity.Start()
 	if a.sync != nil {
 		a.sync.Start()
 	}
@@ -299,6 +304,8 @@ func (a *App) Run(ctx context.Context) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	httpServer.RegisterOnShutdown(func() {
+		// End event streams first so a graceful shutdown does not wait for long-lived SSE requests.
+		_ = a.activity.Close()
 		a.bus.Close()
 	})
 
@@ -322,6 +329,9 @@ func (a *App) Run(ctx context.Context) error {
 func (a *App) Close() error {
 	if a.server != nil {
 		a.server.Close()
+	}
+	if a.activity != nil {
+		_ = a.activity.Close()
 	}
 	if a.bus != nil {
 		a.bus.Close()

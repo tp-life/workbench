@@ -63,7 +63,10 @@ type Server struct {
 	Blobs          *moduledata.Service
 	Extensions     *extensions.Host
 	Workspace      *workspace.Engine
-	Modules        []module.Module
+	// Activity, when set, serves the live layer (/events/stream, /tasks, /activity*) — normally
+	// the workbench/activity hub. Nil keeps the minimal Bus.ServeSSE stream and activity list.
+	Activity interface{ Mount(r chi.Router) }
+	Modules  []module.Module
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
@@ -152,11 +155,14 @@ func (s *Server) Router() http.Handler {
 		r.Put("/modules/{id}/toggle", s.handleToggleModule)
 		r.Get("/settings", s.handleGetSettings)
 		r.Put("/settings", s.handleSaveSettings)
-		r.Get("/activity", s.handleListActivity)
-		r.Post("/activity/read-all", s.handleMarkActivityRead)
-
-		if s.Bus != nil {
-			r.Get("/events/stream", s.Bus.ServeSSE)
+		if s.Activity != nil {
+			s.Activity.Mount(r)
+		} else {
+			r.Get("/activity", s.handleListActivity)
+			r.Post("/activity/read-all", s.handleMarkActivityRead)
+			if s.Bus != nil {
+				r.Get("/events/stream", s.Bus.ServeSSE)
+			}
 		}
 		if s.Broker != nil {
 			s.Broker.Mount(r)
