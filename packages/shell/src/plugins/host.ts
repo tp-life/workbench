@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ComponentType, type ReactNode } from 'react'
 import type { MountFn } from './store'
 import type { PluginInfo } from './types'
+import { configureShellHost, hostKey as shellHostKey, shellApi } from '../services/host'
 
 /*
  * The plugin runtime's only dependency on the surrounding shell. A host (the kernel ShellApp, or a
@@ -199,7 +200,7 @@ let services: PluginHostServices = {}
 
 /** Host-scoped name for local storage keys, locks and window events ("<prefix><rest>"). */
 export function hostKey(rest: string): string {
-  return (services.keyPrefix || 'workbench') + rest
+  return shellHostKey(rest)
 }
 
 export function pageLayout(): ComponentType<PluginPageLayoutProps> | undefined {
@@ -208,35 +209,14 @@ export function pageLayout(): ComponentType<PluginPageLayoutProps> | undefined {
 
 export function configurePluginHost(s: PluginHostServices) {
   services = { ...services, ...s }
+  // One prefix for the whole shell (kernel v0.4): the plugin runtime shares configureShellHost's.
+  if (s.keyPrefix) configureShellHost({ keyPrefix: s.keyPrefix })
 }
 
 // ---------------------------------------------------------------- HTTP
 
-async function defaultApi<T>(path: string, init?: ApiInit): Promise<T> {
-  const { timeoutMs, ...req } = init || {}
-  const ctl = new AbortController()
-  const timer = timeoutMs ? window.setTimeout(() => ctl.abort(), timeoutMs) : 0
-  if (req.signal) req.signal.addEventListener('abort', () => ctl.abort(), { once: true })
-  const headers = new Headers(req.headers)
-  if (req.body && typeof req.body === 'string' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  try {
-    const res = await fetch(path, { credentials: 'same-origin', ...req, headers, signal: ctl.signal })
-    const text = await res.text()
-    let data: any = null
-    try {
-      data = text ? JSON.parse(text) : null
-    } catch {
-      data = text
-    }
-    if (!res.ok) throw new Error((data && typeof data === 'object' && data.error) || `HTTP ${res.status}`)
-    return data as T
-  } finally {
-    if (timer) window.clearTimeout(timer)
-  }
-}
-
 export function api<T>(path: string, init?: ApiInit): Promise<T> {
-  return (services.api || defaultApi)<T>(path, init)
+  return services.api ? services.api<T>(path, init) : shellApi<T>(path, init)
 }
 
 export function wsUrl(path: string): string {

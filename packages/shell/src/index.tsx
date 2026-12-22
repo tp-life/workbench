@@ -113,3 +113,64 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
     },
   }
 }
+
+// ---------------------------------------------------------------- shell services (kernel v0.4)
+export { configureShellHost, shellApi, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
+export {
+  canonicalModule,
+  configureRouting,
+  initialTab,
+  installLegacyRedirects,
+  isKnownModule,
+  isPluginModule,
+  linkHref,
+  locationEvent,
+  readHash,
+  setKnownPluginPages,
+  writeHash,
+  type RouteParts,
+  type RoutingConfig,
+} from './services/routing'
+export { startPolling, usePolling, type PollingOptions } from './services/polling'
+export {
+  LiveProvider,
+  dispatchToModule,
+  notifyModuleMounted,
+  openLink,
+  openPanelEvent,
+  openRefEvent,
+  openTask,
+  openTaskEvent,
+  resolveActivityLink,
+  useLive,
+  useLiveEvent,
+  useModuleSummary,
+  type ActivityItem,
+  type Alert as LiveAlert,
+  type ConnectorState,
+  type LiveMessage,
+  type LiveTask,
+  type Metric as LiveMetric,
+  type ModuleSummary,
+  type OpenPanelRequest,
+  type RuntimeState,
+  type ServiceRuntime,
+  type Tone as LiveTone,
+  type UiLink,
+  type WorkspaceBlockSpec,
+  type WorkspaceLayout,
+  type WorkspaceSummary,
+} from './services/live'
+export {
+  FeaturesProvider,
+  configureFeatures,
+  useCapability,
+  useFeatures,
+  useHostInfo,
+  useHostLabel,
+  type Capability,
+  type FeatureState,
+  type FeaturesConfig,
+  type HostInfo,
+} from './services/features'
+export { emitSettingsChanged, extensionSettingsTab, moduleSettingsTab, useSettingsChanged } from './services/settingsBus'
