@@ -265,6 +265,7 @@ func (s *Service) Mount(r chi.Router) {
 			Collection:   chi.URLParam(req, "collection"),
 			RecordID:     chi.URLParam(req, "recordId"),
 			WriteSecrets: true,
+			MissingIs404: true,
 		}, nil
 	}
 	r.Route("/module-data/v1", func(sub chi.Router) {
@@ -377,6 +378,9 @@ type Scope struct {
 	Owner, Collection, RecordID string
 	// WriteSecrets allows storing or clearing secrets; RevealSecrets returns their values.
 	WriteSecrets, RevealSecrets bool
+	// MissingIs404 answers GET of a missing record with 404 {error} and an existing one with
+	// {record} (the /module-data/v1 admin API); otherwise GET answers {exists, record}.
+	MissingIs404 bool
 }
 
 // ScopeFunc resolves a request's Scope; an error answers 400.
@@ -431,11 +435,19 @@ func (s *Service) RecordGet(fn ScopeFunc) http.HandlerFunc {
 		}
 		rec, err := s.st.GetModuleRecord(sc.Owner, sc.Collection, sc.RecordID, sc.RevealSecrets)
 		if errors.Is(err, store.ErrNotFound) {
+			if sc.MissingIs404 {
+				httpx.WriteErr(w, http.StatusNotFound, errors.New("结构化记录不存在"))
+				return
+			}
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": false, "record": nil})
 			return
 		}
 		if err != nil {
 			httpx.WriteErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if sc.MissingIs404 {
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"record": rec})
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"exists": true, "record": rec})

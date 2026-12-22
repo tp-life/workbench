@@ -177,6 +177,17 @@ func TestRecordsHTTPShapes(t *testing.T) {
 	if code := call(t, r, http.MethodGet, "/module-data/v1/records?module_id=habits", nil, &list); code != http.StatusOK || list.Total != 1 {
 		t.Fatalf("explorer list = %d %+v", code, list)
 	}
+	// The explorer's single-record GET keeps the flagship contract: {record}, 404 when missing.
+	var one struct {
+		Exists *bool               `json:"exists"`
+		Record *store.ModuleRecord `json:"record"`
+	}
+	if code := call(t, r, http.MethodGet, "/module-data/v1/records/habits/days/d1", nil, &one); code != http.StatusOK || one.Exists != nil || one.Record == nil || one.Record.ID != "d1" {
+		t.Fatalf("explorer get = %d %+v", code, one)
+	}
+	if code := call(t, r, http.MethodGet, "/module-data/v1/records/habits/days/nope", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("explorer get missing = %d, want 404", code)
+	}
 	var stats struct {
 		Collections []store.ModuleCollectionStat `json:"collections"`
 	}
