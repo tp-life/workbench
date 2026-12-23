@@ -360,6 +360,7 @@ export {
   getSavedAudioPosition,
   getShellMediaApi as getAudioMediaApi,
   getShellMediaSnapshot as getAudioMediaSnapshot,
+  openArticleSource,
   openAudioTrackSource,
   subscribeShellMedia as subscribeAudioMedia,
   useAudioPlayer,
@@ -375,6 +376,13 @@ export {
   type SynthPreset,
 } from './services/media/audio'
 export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoPlatform, type VideoPlayerApi, type VideoSlotRegistration, type VideoTrack } from './services/media/video'
+export { AudioFloatingDock, VideoFloatingDock, configureMediaDocks, type DockLaterApi, type MediaDocksConfig } from './services/media/docks'
+export {
+  CoverThumb as MediaCoverThumb,
+  InlineActiveProgress as AudioActiveProgress,
+  ProgressScrubber as AudioProgressScrubber,
+  VolumeControl as AudioVolumeControl,
+} from './services/media/audioParts'
 export { claimMediaPlayback, isAnyVoiceActive, onOtherMediaPlay, onVoiceActivityChange, reportVoiceActive, type MediaOwner } from './services/media/mediaBus'
 export { ShellChromeProvider, openPaletteEvent, useModuleSettingsTab, useShellChrome, useShellLayout, type ShellChromeApi } from './services/chrome'
 export {

@@ -18,6 +18,7 @@ import { HostUIProvider, hostUI, useHostNotify } from '../services/hostUI'
 import { LiveProvider, notifyModuleMounted, openLink, openPanelEvent, useLive, useLiveEvent, type OpenPanelRequest } from '../services/live'
 import { AudioPlayerProvider } from '../services/media/audio'
 import { VideoPlayerProvider } from '../services/media/video'
+import { AudioFloatingDock, VideoFloatingDock } from '../services/media/docks'
 import { startPolling } from '../services/polling'
 import { canonicalModule, isKnownModule, locationEvent, readHash, readSettingsRoute, settingsHref, writeHash, type RouteAlias } from '../services/routing'
 import { useThemeController } from '../theme'
@@ -69,9 +70,12 @@ export interface WorkbenchShellOptions {
   providers?: ComponentType<{ children: ReactNode }>[]
   /** Rendered once inside the shell: bridges, background hosts, drawers, floating docks. */
   overlays?: ComponentType[]
-  /** Stacked in the bottom-right corner dock (minimized terminals, audio players). */
+  /**
+   * Stacked in the bottom-right corner dock, top to bottom (minimized terminals, audio players).
+   * Default: the kernel's AudioFloatingDock; a distribution that lists its own includes it where it wants it.
+   */
   cornerDock?: ComponentType[]
-  /** Rendered last, above the corner dock (floating players). */
+  /** Rendered last, above the corner dock (floating players). Default: the kernel's VideoFloatingDock. */
   floating?: ComponentType[]
   /** Labels of modules the palette may name that are not on the rail (e.g. merged pages). */
   moduleLabels?: Record<string, string>
@@ -111,6 +115,8 @@ export const openTerminalEvent = () => hostKey(':open-terminal')
 type ManifestItem = { id: string; kind: string; enabled: boolean; title: string; state?: string }
 
 const HOME = 'home'
+const DEFAULT_CORNER_DOCK: ComponentType[] = [AudioFloatingDock]
+const DEFAULT_FLOATING: ComponentType[] = [VideoFloatingDock]
 
 function initialModule(): string {
   const h = readHash()
@@ -916,11 +922,11 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
       )}
 
       <CornerDock>
-        {(options.cornerDock || []).map((C, i) => (
+        {(options.cornerDock || DEFAULT_CORNER_DOCK).map((C, i) => (
           <C key={i} />
         ))}
       </CornerDock>
-      {(options.floating || []).map((F, i) => (
+      {(options.floating || DEFAULT_FLOATING).map((F, i) => (
         <F key={i} />
       ))}
     </>

@@ -194,6 +194,11 @@ export function openAudioTrackSource(track: AudioTrack | null | undefined) {
   }
 }
 
+/** Opens an article (a video's or podcast episode's page) at the configured articleHref. */
+export function openArticleSource(articleId: string) {
+  if (articleHref && articleId) window.location.hash = articleHref(articleId)
+}
+
 export function canOpenAudioTrackSource(track: AudioTrack | null | undefined): boolean {
   if (!track) return false
   return Boolean(track.onOpenSource || track.sourceLink || track.sourceHref || (!track.generic && track.articleId && articleHref))
