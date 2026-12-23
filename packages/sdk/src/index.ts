@@ -189,8 +189,9 @@ export interface CardSlotContribution<TPayload = any> {
 //   card                      — ShadowRoot cards (CardSlotContribution)
 //   slash-command             — command-menu items that insert content (SlashSlotContribution)
 //   block                     — embedded content blocks (BlockSlotContribution)
+//   panel                     — React sections rendered inside the container's page (PanelSlotContribution)
 
-export type SlotKind = 'action' | 'card' | 'slash-command' | 'block' | 'selection-action'
+export type SlotKind = 'action' | 'card' | 'slash-command' | 'block' | 'selection-action' | 'panel'
 
 export interface DeclaredSlotSpec {
   id: string
@@ -270,6 +271,28 @@ export interface BlockSlotContribution<TAttrs = Record<string, any>> {
    * an undo, and drops the prompt when the block comes back (cut and paste).
    */
   removal?: BlockRemovalPrompt<TAttrs>
+}
+
+/** Props of a contributed panel: the container's payload and the contributing module's context. */
+export interface PanelRenderProps<TPayload = any> {
+  payload: TPayload
+  ctx: WorkbenchModuleContext
+}
+
+/**
+ * A section a module renders inside another module's page (e.g. a project's 日程 panel). Unlike
+ * cards it shares the page's DOM and styles; the container wraps each panel in an error boundary
+ * and orders them by `order` (then contributor).
+ */
+export interface PanelSlotContribution<TPayload = any> {
+  id: string
+  contributorId: string
+  target: string
+  title: string
+  /** Lower first; default 100. */
+  order?: number
+  when?: (payload: TPayload) => boolean
+  render: ComponentType<PanelRenderProps<TPayload>>
 }
 
 export interface BlockRemovalPrompt<TAttrs = Record<string, any>> {
@@ -386,6 +409,10 @@ export interface SlotRegistryClient {
   contributeBlock<TAttrs = Record<string, any>>(contribution: BlockSlotContribution<TAttrs>): CleanupFn
   /** v0.5: enabled block types of a slot. */
   getBlocks(targetSlot: string): BlockSlotContribution[]
+  /** Adds a panel to a panel slot; it renders with the contributing module's context. */
+  contributePanel<TPayload = any>(contribution: PanelSlotContribution<TPayload>): CleanupFn
+  /** Enabled panels of a panel slot whose `when(payload)` matches, in order. */
+  getPanels<TPayload = any>(targetSlot: string, payload?: TPayload): PanelSlotContribution<TPayload>[]
   subscribe(cb: () => void): CleanupFn
 }
 

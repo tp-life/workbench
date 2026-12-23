@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer } from 'react'
-import type { ActionSlotContribution, BlockSlotContribution, DeclaredSlotSpec, SlashSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
+import type { ActionSlotContribution, BlockSlotContribution, DeclaredSlotSpec, PanelSlotContribution, SlashSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
 import { getSlotHostBroker } from './slotBroker'
 
 /*
@@ -57,6 +57,19 @@ export function useSlotBlocks(slotId: string, ctx?: WorkbenchModuleContext): Blo
   return useMemo(
     () => (rt ? rt.getBlocks<BlockSlotContribution>(slotId) : ctx ? ctx.slots.getBlocks(slotId) : []),
     [rt, ctx, slotId, tick],
+  )
+}
+
+/** Enabled panels of a panel slot whose `when(payload)` matches, in order. */
+export function useSlotPanels<TPayload = any>(slotId: string, payload?: TPayload, ctx?: WorkbenchModuleContext): PanelSlotContribution<TPayload>[] {
+  const rt = getSlotHostBroker()
+  const tick = useBrokerTick(ctx)
+  useEffect(() => rt?.touchSlot(slotId), [rt, slotId])
+  const payloadKey = safeKey(payload)
+  return useMemo(
+    () => (rt ? rt.getPanels<PanelSlotContribution<TPayload>>(slotId, payload) : ctx ? (ctx.slots.getPanels(slotId, payload) as PanelSlotContribution<TPayload>[]) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rt, ctx, slotId, payloadKey, tick],
   )
 }
 

@@ -6,3 +6,4 @@
 export * from './dates'
 export { holidayOf, isWorkday, setHolidayDays, type HolidayDay } from './workdays'
 export { cnNum, hasTodoPrefix, parseQuick, parseQuickTodo, stripTodoPrefix, type QuickEvent, type QuickTodo, type Repeat } from './quickParse'
+export { REPEAT_LABEL, repeatText, todoDueLabel, whenLabel } from './labels'

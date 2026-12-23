@@ -9,11 +9,14 @@ import type {
   CardSlotContribution,
   CleanupFn,
   DeclaredSlotSpec,
+  PanelRenderProps,
+  PanelSlotContribution,
   SlashSlotContribution,
   SlotKind,
   SlotRegistryClient,
   WorkbenchModuleContext,
 } from '@workbench/sdk'
+import { createElement } from 'react'
 import { shellApi } from './services/host'
 
 /*
@@ -82,6 +85,7 @@ export class WorkbenchBrokerRuntime {
   private slotCards = new Map<string, SlotEntry[]>()
   private slotSlash = new Map<string, SlotEntry[]>()
   private slotBlocks = new Map<string, SlotEntry[]>()
+  private slotPanels = new Map<string, SlotEntry[]>()
   private declaredSlots = new Map<string, DeclaredSlotSpec>()
   private remoteExtensions: BrokerExtensionPoint[] = []
   private listeners = new Set<() => void>()
@@ -344,6 +348,17 @@ export class WorkbenchBrokerRuntime {
     return this.entriesOf<T>(this.slotBlocks, slotId, undefined)
   }
 
+  /** Adds a panel to a panel slot. */
+  contributePanel<T extends SlotEntry>(entry: T): CleanupFn {
+    return this.addEntry(this.slotPanels, entry)
+  }
+
+  /** Enabled panels of a slot whose `when(payload)` matches, by `order` then contributor. */
+  getPanels<T = any>(slotId: string, payload?: unknown): T[] {
+    const list = this.entriesOf<SlotEntry & { order?: number }>(this.slotPanels, slotId, payload)
+    return [...list].sort((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.contributorId.localeCompare(b.contributorId)) as T[]
+  }
+
   /** Backend extension points of the last topology load (v0.5 hosts). */
   getExtensionPoints(): BrokerExtensionPoint[] {
     return this.remoteExtensions
@@ -465,6 +480,7 @@ export class WorkbenchBrokerRuntime {
     mergeLocal(this.slotCards, 'card')
     mergeLocal(this.slotSlash, 'slash-command')
     mergeLocal(this.slotBlocks, 'block')
+    mergeLocal(this.slotPanels, 'panel')
     const slots = [...slotMap.values()].sort((a, b) => a.id.localeCompare(b.id))
 
     let totalCalls = 0
@@ -586,6 +602,17 @@ export class WorkbenchBrokerRuntime {
       getBlocks: (targetSlot) => {
         this.touchSlot(targetSlot)
         return this.getBlocks<BlockSlotContribution>(targetSlot)
+      },
+      contributePanel: (contribution) => {
+        const ownerId = contributorId || contribution.contributorId
+        const Inner = contribution.render
+        // The panel renders with its contributor's context, whatever the container passes.
+        const render = (props: PanelRenderProps) => createElement(Inner, { ...props, ctx: bind(ownerId, props.ctx) })
+        return this.contributePanel<PanelSlotContribution>({ ...(contribution as PanelSlotContribution), contributorId: ownerId, render })
+      },
+      getPanels: (targetSlot, payload) => {
+        this.touchSlot(targetSlot)
+        return this.getPanels<PanelSlotContribution>(targetSlot, payload)
       },
       subscribe: (cb) => this.subscribe(cb),
     }

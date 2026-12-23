@@ -1,6 +1,7 @@
-import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
+import { Component, Suspense, useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
 import { Bookmark, FileText, Loader2, NotebookPen, Puzzle, Sparkles } from 'lucide-react'
-import type { ActionSlotContribution, CardSlotContribution, CleanupFn, WorkbenchModuleContext } from '@workbench/sdk'
+import type { ActionSlotContribution, CardSlotContribution, CleanupFn, PanelSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
+import { useSlotPanels } from './slotHooks'
 import { getSlotHostBroker } from './slotBroker'
 import { hostToast } from './services/hostUI'
 import { PluginMount } from './plugins/PluginMount'
@@ -202,4 +203,46 @@ function ShadowCard<TPayload>({ card, payload, ctx }: { card: CardSlotContributi
   }, [card, ctx, payload])
 
   return <div ref={hostRef} />
+}
+
+// ---------------------------------------------------------------- panels (v0.5)
+
+class PanelBoundary extends Component<{ title: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    if (this.state.failed) return <div className="ui-card px-3 py-2 text-[12px] text-muted">「{this.props.title}」加载失败</div>
+    return this.props.children
+  }
+}
+
+export interface SlotPanelsProps<TPayload> {
+  slot: string
+  payload: TPayload
+  /** The host's module context (needed only outside a workbench shell). */
+  ctx?: WorkbenchModuleContext
+  /** Wraps each panel (e.g. in the container's section card); default: as is. */
+  wrap?: (panel: PanelSlotContribution<TPayload>, body: ReactNode) => ReactNode
+}
+
+/** Renders the enabled panels of a panel slot in order, each behind an error boundary. */
+export function SlotPanels<TPayload = Record<string, unknown>>({ slot, payload, ctx, wrap }: SlotPanelsProps<TPayload>) {
+  const panels = useSlotPanels<TPayload>(slot, payload, ctx)
+  return (
+    <>
+      {panels.map((p) => {
+        const Render = p.render
+        const body = (
+          <PanelBoundary title={p.title}>
+            <Suspense fallback={<div className="ui-skeleton h-16 rounded-xl" />}>
+              <Render payload={payload} ctx={ctx as WorkbenchModuleContext} />
+            </Suspense>
+          </PanelBoundary>
+        )
+        return <span key={`${p.contributorId}:${p.id}`} className="contents">{wrap ? wrap(p, body) : body}</span>
+      })}
+    </>
+  )
 }
