@@ -63,7 +63,7 @@ export {
 export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, type SlotEntry } from './broker'
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
 export { SlotActionBar, SlotCardHost, type SlotActionBarProps, type SlotCardHostProps } from './SlotHost'
-export { useCapabilityAvailable, useDeclaredSlot, useSlotBlocks, useSlotSlashItems } from './slotHooks'
+export { useCapabilityAvailable, useDeclaredSlot, useSlotActions, useSlotBlocks, useSlotSlashItems } from './slotHooks'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export type { SyncSettingsPaneProps, SyncModuleMeta, SyncModuleCopy, SyncPaneCopy, SyncSettings, SyncConflictView } from './SyncSettingsPane'
 export { aiApi, streamSSE, streamEvents, MODEL_PRESETS, TTS_PRESETS, type AIVoicePreviewer, type AISettings, type AIProvider, type AIMessage } from './ai'

@@ -142,6 +142,11 @@ export interface ModalOptions {
   width?: number
   /** Called once the modal closed (by close(), Escape or the backdrop). */
   onClose?: () => void
+  /**
+   * v0.5: render() draws its own dialog (e.g. a module's existing modal component); the host only
+   * mounts it at the root, without its own frame, title or backdrop.
+   */
+  chromeless?: boolean
   render: (props: { close: () => void }) => ReactNode
 }
 
@@ -221,6 +226,11 @@ export interface SlashSlotContribution {
   group?: string
   badge?: string
   when?: (meta: Record<string, any>) => boolean
+  /**
+   * Short label when the container may also offer this command as a toolbar button (containers
+   * without a toolbar ignore it). insertCtx.rect is then the button's rect.
+   */
+  toolbarLabel?: string
   run: (insertCtx: CommandInsertContext, ctx: WorkbenchModuleContext) => void | Promise<void>
 }
 
@@ -254,6 +264,22 @@ export interface BlockSlotContribution<TAttrs = Record<string, any>> {
   render: ComponentType<BlockRenderProps<TAttrs>>
   /** Short text shown when the block cannot render (contributor off, render failed). */
   fallbackText?: (attrs: TAttrs) => string
+  /**
+   * Optional follow-up offered when the user deletes the block in an editable container, e.g. also
+   * deleting the record it references. The container shows the message with these actions next to
+   * an undo, and drops the prompt when the block comes back (cut and paste).
+   */
+  removal?: BlockRemovalPrompt<TAttrs>
+}
+
+export interface BlockRemovalPrompt<TAttrs = Record<string, any>> {
+  message: string
+  actions: {
+    label: string
+    danger?: boolean
+    /** Resolves to a short confirmation for a toast (or nothing); rejecting reports the error. */
+    run: (attrs: TAttrs) => Promise<string | void>
+  }[]
 }
 
 export interface BrokerCapabilityStatus {

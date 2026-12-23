@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer } from 'react'
-import type { BlockSlotContribution, DeclaredSlotSpec, SlashSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
+import type { ActionSlotContribution, BlockSlotContribution, DeclaredSlotSpec, SlashSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
 import { getSlotHostBroker } from './slotBroker'
 
 /*
@@ -29,6 +29,23 @@ export function useSlotSlashItems(slotId: string, meta?: Record<string, any>, ct
     () => (rt ? rt.getSlash<SlashSlotContribution>(slotId, meta) : ctx ? ctx.slots.getSlash(slotId, meta) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rt, ctx, slotId, metaKey, tick],
+  )
+}
+
+/**
+ * Enabled actions of an action / selection-action slot whose `when(payload)` matches, for containers
+ * that render the buttons themselves (SlotActionBar renders a plain bar). `run(payload)` gets the
+ * contributor's context.
+ */
+export function useSlotActions<TPayload = any>(slotId: string, payload?: TPayload, ctx?: WorkbenchModuleContext): ActionSlotContribution<TPayload>[] {
+  const rt = getSlotHostBroker()
+  const tick = useBrokerTick(ctx)
+  useEffect(() => rt?.touchSlot(slotId), [rt, slotId])
+  const payloadKey = safeKey(payload)
+  return useMemo(
+    () => (rt ? rt.getActions<ActionSlotContribution<TPayload>>(slotId, payload) : ctx ? (ctx.slots.getActions(slotId, payload) as ActionSlotContribution<TPayload>[]) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rt, ctx, slotId, payloadKey, tick],
   )
 }
 

@@ -348,6 +348,7 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
 /** One ctx.ui.openModal modal (its onClose removes it from the stack). */
 function HostModal({ state }: { state: HostModalState }) {
   const close = state.onClose || (() => {})
+  if (state.chromeless) return <>{state.render({ close })}</>
   return (
     <Dialog title={state.title} description={state.description} maxWidth={state.width ?? 560} onClose={close}>
       {state.render({ close })}

@@ -135,6 +135,10 @@ export function locationEvent(): string {
 export function writeHash(module: string, tab: string) {
   const next = `#${module}/${tab}`
   if (window.location.hash === next) return
+  // While the settings center is open it owns the address (it restores the module's on close): a
+  // module mounting or switching pages underneath it, e.g. on a cold "#settings/…" load, must not
+  // overwrite it.
+  if (module !== SETTINGS_ROUTE && readSettingsRoute()) return
   window.history.replaceState(null, '', next)
   window.dispatchEvent(new Event(locationEvent()))
 }
