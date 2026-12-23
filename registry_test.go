@@ -3,6 +3,8 @@ package workbench
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -103,7 +105,9 @@ func (m *pagesMod) SyncRefreshEvents() []syncer.RefreshEvent {
 type shelfMod struct{ lifecycleCounter }
 
 func (m *shelfMod) ID() string        { return "shelf" }
-func (m *shelfMod) Mount(chi.Router)  {}
+func (m *shelfMod) Mount(r chi.Router) {
+	r.Get("/shelf/ping", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+}
 func (m *shelfMod) Close() error      { return nil }
 func (m *shelfMod) FeatureID() string { return "pages" }
 func (m *shelfMod) HomeBlocks() []module.HomeBlockSpec {
@@ -167,7 +171,15 @@ func TestRegisterHostContextAndLateBinding(t *testing.T) {
 		t.Fatalf("late-bound invoke: %q %v", id, err)
 	}
 
-	// Sub-module follows its parent's switch: gating, broker availability, lifecycle.
+	// Sub-module follows its parent's switch: gating, routes, broker availability, lifecycle.
+	ping := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.BuildHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9611/api/shelf/ping", nil))
+		return rec
+	}
+	if rec := ping(); rec.Code != http.StatusNoContent {
+		t.Fatalf("shelf route with pages on: %d %s", rec.Code, rec.Body.String())
+	}
 	if app.FeatureOf("shelf") != "pages" {
 		t.Fatalf("feature of shelf: %q", app.FeatureOf("shelf"))
 	}
@@ -182,6 +194,9 @@ func TestRegisterHostContextAndLateBinding(t *testing.T) {
 	}
 	if _, err := reader.saveAsPage("t"); !broker.IsUnavailable(err) {
 		t.Fatalf("disabled provider: %v", err)
+	}
+	if rec := ping(); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"module":"pages"`) {
+		t.Fatalf("shelf route with pages off: %d %s", rec.Code, rec.Body.String())
 	}
 	if _, stops := shelf.counts(); stops != 1 {
 		t.Fatalf("shelf lifecycle not bound to the pages feature: stops=%d", stops)

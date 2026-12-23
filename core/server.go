@@ -134,6 +134,18 @@ func (s *Server) IsModuleEnabled(id string) bool {
 	return !off && s.Features.Enabled(id)
 }
 
+// moduleSwitch returns the switch that has turned m off ("" when m is on): m's own, or the parent
+// feature it follows (module.FeatureBinder).
+func (s *Server) moduleSwitch(m module.Module) string {
+	if !s.IsModuleEnabled(m.ID()) {
+		return m.ID()
+	}
+	if fid := module.FeatureOf(m); fid != m.ID() && !s.IsModuleEnabled(fid) {
+		return fid
+	}
+	return ""
+}
+
 // PrepareSetup generates a one-time setup token when authentication is required (server profile or
 // non-loopback listen) and no panel password has been configured yet.
 func (s *Server) PrepareSetup() string {
@@ -245,7 +257,7 @@ func (s *Server) Router() http.Handler {
 			}
 			mod := m
 			r.Group(func(r chi.Router) {
-				r.Use(s.moduleGate(mod.ID()))
+				r.Use(s.moduleGate(mod))
 				mod.Mount(r)
 			})
 		}
@@ -282,11 +294,13 @@ func (s *Server) servesEmbedSDK() bool {
 	return false
 }
 
-func (s *Server) moduleGate(moduleID string) func(http.Handler) http.Handler {
+// moduleGate answers 409 module_disabled while m, or the parent feature it follows, is switched off
+// ("module" names the switch to turn back on).
+func (s *Server) moduleGate(m module.Module) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !s.IsModuleEnabled(moduleID) {
-				httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": module.ErrModuleDisabled.Error(), "module": moduleID})
+			if off := s.moduleSwitch(m); off != "" {
+				httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": module.ErrModuleDisabled.Error(), "module": off})
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -535,7 +549,7 @@ func (s *Server) handleListModules(w http.ResponseWriter, _ *http.Request) {
 		}
 		ids = append(ids, m.ID())
 		man := module.Describe(m)
-		if !s.IsModuleEnabled(m.ID()) {
+		if s.moduleSwitch(m) != "" {
 			man.Enabled = false
 			man.State = "disabled"
 		}
