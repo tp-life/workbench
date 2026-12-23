@@ -197,7 +197,9 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
   const summaryTimer = useRef<number | null>(null)
   const loadSummary = useCallback(async () => {
     try {
-      setSummary(await api<WorkspaceSummary>('/api/workspace/summary'))
+      const s = await api<WorkspaceSummary>('/api/workspace/summary')
+      // Hosts without connector modules may omit the list.
+      setSummary({ ...s, summaries: s.summaries || [], connectors: s.connectors || [] })
     } catch {
       // keep the previous summary; the stream / fallback poll retries
     }

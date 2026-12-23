@@ -69,8 +69,16 @@ let config: ShellModulesConfig = {
   groups: [],
 }
 
+let configured = false
+
 export function configureShellModules(c: ShellModulesConfig) {
   config = { ...c }
+  configured = true
+}
+
+/** Whether a distribution configured the table (createWorkbenchApp derives it otherwise). */
+export function shellModulesConfigured(): boolean {
+  return configured
 }
 
 export function shellModules(): ShellModulesConfig {

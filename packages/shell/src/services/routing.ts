@@ -36,6 +36,11 @@ export function configureRouting(c: RoutingConfig) {
 
 const knownModules = (): readonly string[] => cfg.modules?.() ?? []
 
+/** Whether the distribution told the router its module IDs. */
+export function routingHasModules(): boolean {
+  return !!cfg.modules
+}
+
 /** Normalizes a module ID that was merged into another one. */
 export function canonicalModule(id: string): string {
   return cfg.mergedInto?.[id] || id
