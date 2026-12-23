@@ -1,12 +1,14 @@
-import { useState, type ComponentType, type ReactNode } from 'react'
-import { ChevronUp } from 'lucide-react'
+import { type ComponentType, type ReactNode } from 'react'
 import { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from '../ModuleSidebarLayout'
+import { FrameFooterSettings, FrameLayout, FrameSidebarNav, useInShellFrame } from '../layout/AppShell'
+import { useShellModuleLabel } from '../layout/shared'
 
 /*
  * Shell components a module page renders into (contract v2): the page layout (module nav, footer,
  * actions, topbar extra), the module nav, the sidebar-footer settings popover and the slot hosts.
  * The shell supplies its own (configureShellComponents: the flagship portals them into its chrome);
- * these defaults work in any host. They become the kernel's own implementations in C5.
+ * the defaults are the kernel's own: inside <AppShell> the layout portals into its slots, elsewhere it
+ * falls back to a self-contained sidebar layout.
  */
 
 export interface ShellLayoutProps {
@@ -58,7 +60,9 @@ export function configureShellComponents(c: ShellComponents) {
 
 export function ShellLayout(props: ShellLayoutProps) {
   const C = comps.ShellLayout
+  const inFrame = useInShellFrame()
   if (C) return <C {...props} />
+  if (inFrame) return <FrameLayout {...props} children={props.children} />
   return (
     <ModuleSidebarLayout actions={props.actions} nav={props.nav} footer={props.footer}>
       {props.children}
@@ -68,42 +72,16 @@ export function ShellLayout(props: ShellLayoutProps) {
 
 export function ShellSidebarNav<T extends string = string>(props: { items: SidebarNavItem<T>[]; active: T; onSelect: (id: T) => void }) {
   const C = comps.SidebarNav
+  const inFrame = useInShellFrame()
   if (C) return <C {...props} />
+  if (inFrame) return <FrameSidebarNav {...(props as any)} />
   return <SidebarNav {...props} />
 }
 
 export function ModuleFooterSettings(props: ModuleFooterSettingsProps) {
   const C = comps.ModuleFooterSettings
   if (C) return <C {...props} />
-  return <DefaultFooterSettings {...props} />
-}
-
-function DefaultFooterSettings({ label, extra, title, children }: ModuleFooterSettingsProps) {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="relative">
-      {open && (
-        <div className="mb-2 rounded-lg border border-hairline bg-elevated p-3 shadow-lg">
-          <div className="mb-1.5 flex items-center justify-between">
-            <span className="text-[12.5px] font-semibold text-ink">{title}</span>
-            <button type="button" className="text-[11.5px] text-muted hover:text-ink" onClick={() => setOpen(false)}>
-              收起
-            </button>
-          </div>
-          {children(() => setOpen(false))}
-        </div>
-      )}
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-muted transition-colors hover:bg-surface-strong/70 hover:text-ink"
-      >
-        <span className="truncate">{label}</span>
-        {extra}
-        <ChevronUp className={`h-3.5 w-3.5 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
-      </button>
-    </div>
-  )
+  return <FrameFooterSettings {...props} />
 }
 
 /** Typed cross-module / plugin actions of a slot (renders nothing without a shell slot host). */
@@ -228,13 +206,7 @@ export function AlertsBar(props: { summaries: any[]; label: (id: string) => stri
   return C ? <C {...props} /> : null
 }
 
-const idLabel = (id: string) => id
-
-function useIdLabel() {
-  return idLabel
-}
-
-/** The label of a module ID as the shell shows it (the module ID without a host). */
+/** The label of a module ID as the shell shows it (module table, switcher, merged modules; else the ID). */
 export function useModuleLabel(): (id: string) => string {
-  return (comps.useModuleLabel || useIdLabel)()
+  return (comps.useModuleLabel || useShellModuleLabel)()
 }

@@ -5,6 +5,7 @@ import { useOptionalHostNotify, type ShellHostUIApi, hostUI, type ConfirmState, 
 import { locationEvent, readHash } from './routing'
 import { openPanelEvent, type OpenPanelRequest } from './live'
 import { moduleSettingsTab, useSettingsChanged } from './settingsBus'
+import type { ThemePreference } from '../theme'
 
 /*
  * The shell chrome a module page talks to (contract v2): toasts and confirms, the settings center
@@ -31,6 +32,10 @@ export interface ShellChromeApi {
   toggleSidebar: () => void
   closeSidebar: () => void
   resolvedTheme: 'light' | 'dark'
+  /** Theme preference ('system' follows the OS). */
+  theme: ThemePreference
+  setTheme(t: ThemePreference): void
+  cycleTheme(): void
   authStatus: any | null
   refreshAuth: () => void
   /** Connector modules from the backend manifest (all, including disabled ones). */
@@ -109,6 +114,9 @@ export function useShellChrome(): ShellChromeApi {
       toggleSidebar: noop,
       closeSidebar: noop,
       resolvedTheme,
+      theme: 'system',
+      setTheme: noop,
+      cycleTheme: noop,
       authStatus: null,
       refreshAuth: noop,
       connectors: [],

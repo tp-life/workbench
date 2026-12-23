@@ -264,3 +264,60 @@ export {
 } from './services/components'
 export { AIStatusCard } from './AIStatusCard'
 export { CapabilityNotice, CapabilityUnavailable } from './CapabilityUnavailable'
+
+// ---------------------------------------------------------------- shell frame (kernel v0.4, C5)
+export {
+  AppShell,
+  FrameFooterSettings,
+  FrameLayout,
+  FrameSidebarNav,
+  homeSwitcherMeta,
+  mergedSwitcherMeta,
+  useInShellFrame,
+  useSwitcherModules,
+  type NavItem as ShellNavItem,
+  type SwitcherMeta,
+} from './layout/AppShell'
+export { configureShellFrame, type ShellFrame } from './layout/frame'
+export {
+  builtinModuleIds,
+  configureShellModules,
+  connectorMeta,
+  fallbackConnectorMeta,
+  moduleKeywords,
+  modulePageEnabled,
+  paletteTags,
+  shellHomeModule,
+  shellModuleById,
+  shellModuleGroups,
+  shellModules,
+  summaryOnlyModules,
+  type ShellConnectorMeta,
+  type ShellModuleMeta,
+  type ShellModulesConfig,
+} from './layout/modules'
+export { CommandPalette } from './layout/CommandPalette'
+export { RailMorePopover } from './layout/RailMorePopover'
+export { NotificationBell, TaskTray } from './layout/TaskTray'
+export { ActivityRow, SeverityIcon, TaskRow, TaskStatusIcon, useShellModuleLabel } from './layout/shared'
+export {
+  SIDEBAR_AUTO_PIN_LIMIT,
+  applyOrder,
+  moveTo,
+  partitionSidebarModules,
+  saveSidebarPrefs,
+  useSidebarPrefs,
+  type SidebarPrefs,
+} from './layout/sidebarOrder'
+export {
+  AttachRuntimeLabel,
+  RUNTIME_LABEL,
+  ServicesPanel,
+  attachChangeConfirm,
+  controlService,
+  fetchRuntime,
+  runServiceActions,
+  useConnectorStates,
+  type RuntimeInfo,
+  type ServiceAction,
+} from './layout/ConnectorRuntime'
