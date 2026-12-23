@@ -2,6 +2,7 @@ import { type ComponentType, type ReactNode } from 'react'
 import { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from '../ModuleSidebarLayout'
 import { FrameFooterSettings, FrameLayout, FrameSidebarNav, useInShellFrame } from '../layout/AppShell'
 import { useShellModuleLabel } from '../layout/shared'
+import { AlertsBar as HomeAlertsBar } from '../home/HomeModule'
 
 /*
  * Shell components a module page renders into (contract v2): the page layout (module nav, footer,
@@ -202,8 +203,8 @@ export function CodeEditor(props: CodeEditorProps) {
 
 /** The alerts strip of module summaries; renders nothing without the host's. */
 export function AlertsBar(props: { summaries: any[]; label: (id: string) => string }) {
-  const C = comps.AlertsBar
-  return C ? <C {...props} /> : null
+  const C = comps.AlertsBar || HomeAlertsBar
+  return <C {...props} />
 }
 
 /** The label of a module ID as the shell shows it (module table, switcher, merged modules; else the ID). */

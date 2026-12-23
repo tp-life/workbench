@@ -321,3 +321,16 @@ export {
   type RuntimeInfo,
   type ServiceAction,
 } from './layout/ConnectorRuntime'
+export { HomeModule, ModuleCard, StateChip } from './home/HomeModule'
+export { ErrorToasts, NotificationCenter, SyncAlerts } from './home/NotificationCenter'
+export { configureShellHome, shellHome, type HomeLeadBlock, type ShellHomeConfig } from './home/config'
+export {
+  buildCanonicalHomeOrder,
+  getRegisteredHomeBlocks,
+  isWidgetModule,
+  normalizeColumnSpan,
+  registerHomeBlock,
+  type ColumnSpan,
+  type HomeBlockRegistration,
+  type HomeBlockRenderContext,
+} from './home/registry'
