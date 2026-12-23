@@ -3,6 +3,7 @@ import { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from '../ModuleS
 import { FrameFooterSettings, FrameLayout, FrameSidebarNav, useInShellFrame } from '../layout/AppShell'
 import { useShellModuleLabel } from '../layout/shared'
 import { AlertsBar as HomeAlertsBar } from '../home/HomeModule'
+import { SlotActionBar, SlotCardHost, type SlotActionBarProps, type SlotCardHostProps } from '../SlotHost'
 
 /*
  * Shell components a module page renders into (contract v2): the page layout (module nav, footer,
@@ -85,16 +86,16 @@ export function ModuleFooterSettings(props: ModuleFooterSettingsProps) {
   return <FrameFooterSettings {...props} />
 }
 
-/** Typed cross-module / plugin actions of a slot (renders nothing without a shell slot host). */
-export function ShellSlotActionBar(props: any) {
-  const C = comps.SlotActionBar
-  return C ? <C {...props} /> : null
+/** Typed cross-module / plugin actions of a slot (the kernel SlotActionBar unless the host replaces it). */
+export function ShellSlotActionBar(props: SlotActionBarProps<any>) {
+  const C = comps.SlotActionBar || SlotActionBar
+  return <C {...props} />
 }
 
-/** Plugin cards of a slot (renders nothing without a shell slot host). */
-export function ShellSlotCardHost(props: any) {
-  const C = comps.SlotCardHost
-  return C ? <C {...props} /> : null
+/** Cards of a slot (the kernel SlotCardHost unless the host replaces it). */
+export function ShellSlotCardHost(props: SlotCardHostProps<any>) {
+  const C = comps.SlotCardHost || SlotCardHost
+  return <C {...props} />
 }
 
 export interface PathPickButtonProps {

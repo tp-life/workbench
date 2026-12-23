@@ -7,11 +7,16 @@ import type {
   CollectionRecord,
   CommandSpec,
   MediaServiceApi,
+  SearchHit,
+  SearchProvider,
   WorkbenchLiveEvent,
   WorkbenchModuleContext,
 } from '@workbench/sdk'
 import type { WorkbenchBrokerRuntime } from '../broker'
-import { setCommands } from '../services/commands'
+import { setCommands, setCommandSearch, type ShellCommand } from '../services/commands'
+import { featureClient } from '../services/features'
+import { routeClient } from '../services/routing'
+import { settingsBusClient } from '../services/settingsBus'
 import { shellApi } from '../services/host'
 import { hostUI } from '../services/hostUI'
 import { openLink, openPanelEvent, type LiveMessage, type OpenPanelRequest } from '../services/live'
@@ -232,9 +237,29 @@ function flushCommands(moduleId: string, deps: ModuleContextDeps, ctx: () => Wor
   )
 }
 
-function openSettings(tab?: string) {
-  const detail: OpenPanelRequest = { kind: 'settings', tab: tab || 'general' }
+function openSettings(tab?: string, focus?: string) {
+  const detail: OpenPanelRequest = { kind: 'settings', tab: tab || 'general', ref: focus }
   window.dispatchEvent(new CustomEvent<OpenPanelRequest>(openPanelEvent(), { detail }))
+}
+
+let searchSeq = 0
+
+/** ctx.search.register: a ⌘K search source of the module (hits default to the module's palette icon). */
+function registerSearch(moduleId: string, deps: ModuleContextDeps, provider: SearchProvider) {
+  const group = `${moduleId}:ctx-search:${++searchSeq}`
+  const toCommand = (h: SearchHit): ShellCommand => ({
+    id: h.id,
+    category: h.category,
+    title: h.title,
+    sub: h.sub,
+    keywords: h.keywords,
+    badge: h.badge,
+    icon: h.icon || deps.icon,
+    module: h.link?.module || moduleId,
+    run: h.run || (() => openLink(h.link || { module: moduleId })),
+  })
+  setCommandSearch(group, async (query, signal) => (await provider(query, signal)).map(toCommand))
+  return () => setCommandSearch(group, null)
 }
 
 export function createModuleContext(moduleId: string, deps: ModuleContextDeps): WorkbenchModuleContext {
@@ -265,6 +290,10 @@ export function createModuleContext(moduleId: string, deps: ModuleContextDeps): 
       },
     },
     blobs: createBlobClient(moduleId),
+    features: featureClient,
+    search: { register: (provider) => registerSearch(moduleId, deps, provider) },
+    settings: settingsBusClient,
+    route: routeClient,
     navigate: (target) => openLink(target),
     collection: <T = Record<string, any>,>(name: string) => createCollectionClient<T>(moduleId, name),
     apiFetch: <T = any,>(path: string, init?: RequestInit) => shellApi<T>(path, init),

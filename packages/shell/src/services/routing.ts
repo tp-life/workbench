@@ -1,3 +1,4 @@
+import type { RouteClient } from '@workbench/sdk'
 import { hostKey } from './host'
 
 /*
@@ -136,6 +137,23 @@ export function writeHash(module: string, tab: string) {
   if (window.location.hash === next) return
   window.history.replaceState(null, '', next)
   window.dispatchEvent(new Event(locationEvent()))
+}
+
+/** The current route outside React (each module's ctx.route), following hash and in-app changes. */
+export const routeClient: RouteClient = {
+  current: () => {
+    const h = readHash()
+    return { module: h.module || '', tab: h.tab || undefined }
+  },
+  subscribe: (cb) => {
+    const on = () => cb(routeClient.current())
+    window.addEventListener('hashchange', on)
+    window.addEventListener(locationEvent(), on)
+    return () => {
+      window.removeEventListener('hashchange', on)
+      window.removeEventListener(locationEvent(), on)
+    }
+  },
 }
 
 /** Tab state for a module, persisted in the URL hash. */

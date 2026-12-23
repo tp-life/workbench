@@ -309,8 +309,9 @@ export interface BlobStoreClient {
 
 // ---------------- Shell services (contract v2) ----------------
 //
-// Contract v2 (kernel v0.4) moves the services modules used to get from host-injected runtime seams
-// into ctx. They are optional while both shells migrate (v0.4.0-alpha) and become required in v0.4.0.
+// Contract v2 (kernel v0.4): the shell services every module context carries. React code in a
+// workbench shell may use the matching @workbench/shell hooks instead (useFeatures, useRegisterShellSearch,
+// useSettingsChanged, readHash …); ctx is the way for plugins, providers and code outside the React tree.
 
 /** Feature switches of this device (GET /api/features), plus the server-mode exec capability gate. */
 export interface FeatureClient {
@@ -356,7 +357,7 @@ export interface RouteClient {
 
 /** Shell UI actions added in contract v2 on top of HostUIApi. */
 export interface ShellUIExtras {
-  /** Opens the settings center on a tab: a shell tab ID, `module:<id>` or `extension:<id>`. */
+  /** Opens the settings center on a tab: a shell tab ID, `module:<id>` or `ext:<id>`. */
   openSettings(tab?: string, focus?: string): void
   /** Opens the ⌘K palette. */
   openPalette(): void
@@ -375,7 +376,7 @@ export interface WorkbenchModuleContext {
   readonly moduleId: string
   readonly brand: BrandPayload
   readonly theme: 'light' | 'dark'
-  readonly ui: HostUIApi & Partial<ShellUIExtras>
+  readonly ui: HostUIApi & ShellUIExtras
   readonly media: MediaServiceApi
   readonly events: LiveEventClient
   readonly capabilities: CapabilityBrokerClient
@@ -383,13 +384,13 @@ export interface WorkbenchModuleContext {
   readonly commands: CommandRegistryClient
   readonly blobs: BlobStoreClient
   /** Contract v2: feature switches and capability gates. */
-  readonly features?: FeatureClient
+  readonly features: FeatureClient
   /** Contract v2: ⌘K search sources. */
-  readonly search?: SearchRegistryClient
+  readonly search: SearchRegistryClient
   /** Contract v2: cross-module settings bus. */
-  readonly settings?: SettingsBusClient
+  readonly settings: SettingsBusClient
   /** Contract v2: the current route. */
-  readonly route?: RouteClient
+  readonly route: RouteClient
   navigate(target: RouteTarget): void
   collection<T = Record<string, any>>(name: string): CollectionClient<T>
   apiFetch<T = any>(path: string, init?: RequestInit): Promise<T>

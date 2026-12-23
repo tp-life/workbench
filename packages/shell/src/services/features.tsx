@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import type { FeatureClient } from '@workbench/sdk'
 import { shellApi as api } from './host'
 import { useLiveEvent } from './live'
 
@@ -71,6 +72,22 @@ const AVAILABLE = (id: string): Capability => ({ id, title: id, status: 'availab
 
 const FeaturesContext = createContext<FeaturesContextValue | null>(null)
 
+// The provider's current state for code outside React (ctx.features).
+let current: Pick<FeaturesContextValue, 'enabled' | 'capability'> = { enabled: defaultEnabled, capability: AVAILABLE }
+const featureListeners = new Set<() => void>()
+
+/** Feature switches and capability gates outside React (each module's ctx.features). */
+export const featureClient: FeatureClient = {
+  enabled: (id) => current.enabled(id),
+  allows: (capability) => current.capability(capability).status === 'available',
+  subscribe: (cb) => {
+    featureListeners.add(cb)
+    return () => {
+      featureListeners.delete(cb)
+    }
+  },
+}
+
 export function FeaturesProvider({ children }: { children: ReactNode }) {
   const [features, setFeatures] = useState<FeatureState[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -94,8 +111,10 @@ export function FeaturesProvider({ children }: { children: ReactNode }) {
       const list = await api<FeatureState[]>('/api/features')
       setFeatures(Array.isArray(list) ? list : [])
       setLoaded(true)
-    } catch {
-      // Keep previous list if session expired
+    } catch (e: any) {
+      // A host without a feature catalog (no App.WithFeatures): every module is on.
+      if (e?.status === 404) setLoaded(true)
+      // Otherwise keep the previous list (e.g. the session expired).
     }
   }, [])
 
@@ -133,6 +152,11 @@ export function FeaturesProvider({ children }: { children: ReactNode }) {
     await reload()
     return undefined
   }, [reload])
+
+  useEffect(() => {
+    current = { enabled, capability }
+    featureListeners.forEach((cb) => cb())
+  }, [enabled, capability])
 
   const value = useMemo<FeaturesContextValue>(
     () => ({ features, loaded, enabled, setFeature, reload, capability, host }),

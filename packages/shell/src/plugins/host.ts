@@ -4,9 +4,9 @@ import type { PluginInfo } from './types'
 import { configureShellHost, hostKey as shellHostKey, shellApi } from '../services/host'
 
 /*
- * The plugin runtime's only dependency on the surrounding shell. A host (the kernel ShellApp, or a
- * product shell with its own routing, command palette, media player and dialogs) calls
- * configurePluginHost once before mounting <PluginHost />; every function below delegates to it.
+ * The plugin runtime's only dependency on the surrounding shell. The workbench shell calls
+ * configurePluginHost (shell/pluginHost.tsx) once before mounting <PluginHost />; every function
+ * below delegates to it.
  * Unconfigured parts degrade to no-ops so a minimal host still runs plugins.
  */
 

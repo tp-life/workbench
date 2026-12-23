@@ -28,6 +28,7 @@ import type { PluginBrokerPort } from '../plugins/host'
 import type { KernelSettingsEnv, SettingsCenterConfig, SettingsCenterProps, SettingsTab } from '../settings/types'
 import { createModuleContext, moduleEventsClient, publishModuleEvent, setModuleContextResolver } from './moduleContext'
 import { configureShellPluginHost } from './pluginHost'
+import { setSlotHostBroker } from '../SlotHost'
 import { LockScreen } from './LockScreen'
 import { CornerDock } from './CornerDock'
 
@@ -58,8 +59,9 @@ export interface WorkbenchShellOptions {
   /** The capability & slot broker (default: one owned by the shell). */
   broker?: WorkbenchBrokerRuntime
   /**
-   * How the plugin runtime reaches the broker. createWorkbenchApp: kernel slot cards in a ShadowRoot;
-   * createWorkbenchHost: the broker itself (the distribution's slot host mounts plugin cards).
+   * How the plugin runtime reaches the broker. createWorkbenchApp: plugin slot cards as SDK cards
+   * (mounted in a ShadowRoot with the plugin's style.css); createWorkbenchHost: the broker itself
+   * (plugin cards keep their plugin ID and mount through PluginMount). The kernel slot hosts render both.
    */
   pluginBrokerPort?: (b: WorkbenchBrokerRuntime) => PluginBrokerPort
   /** Feature ID of a module ID for the broker's enabled check (e.g. books → rss). */
@@ -789,6 +791,7 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
   if (!brokerRef.current) brokerRef.current = options.broker || new WorkbenchBrokerRuntime()
   const broker = brokerRef.current
   configureShellPluginHost(broker, options.pluginBrokerPort || ((b) => b as unknown as PluginBrokerPort))
+  setSlotHostBroker(broker)
   const ctxCache = useRef(new Map<string, any>())
   const ctxKey = `${resolvedTheme}|${brand.app_name}`
   const ctxFor = useCallback(
@@ -807,11 +810,10 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
   )
   // Home blocks and settings panes resolve module contexts while this renders.
   setModuleContextResolver(ctxFor)
-  // A broker the shell owns hands its contexts to providers; a distribution's keeps its own binding.
-  const ownsBroker = !options.broker
+  // Slot contributions and capability providers run with their module's context.
   useEffect(() => {
-    if (ownsBroker) broker.setContextResolver(ctxFor)
-  }, [broker, ctxFor, ownsBroker])
+    broker.setContextResolver(ctxFor)
+  }, [broker, ctxFor])
 
   // Plugins / external connectors when the host serves them.
   const [extensions, setExtensions] = useState<boolean>(options.extensions ?? false)

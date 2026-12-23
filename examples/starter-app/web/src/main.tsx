@@ -157,7 +157,7 @@ function BookmarksPage({ ctx, activeTab }: { ctx: WorkbenchModuleContext; active
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
                     {/* Render cross-module slot actions via kernel SlotActionBar (returns null if Pomodoro is disabled!) */}
-                    <SlotActionBar slot="bookmarks.item.actions" payload={item} ctx={ctx} compact />
+                    <SlotActionBar slot="bookmarks.item.actions" payload={item} ctx={ctx} />
 
                     <button
                       type="button"

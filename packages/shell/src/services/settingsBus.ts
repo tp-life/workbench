@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import type { SettingsBusClient } from '@workbench/sdk'
 import { hostKey } from './host'
 
 /*
@@ -34,4 +35,18 @@ export function useSettingsChanged(domains: string | string[], handler: () => vo
     window.addEventListener(name, onEv)
     return () => window.removeEventListener(name, onEv)
   }, [key])
+}
+
+/** The settings bus outside React (each module's ctx.settings): every domain, unfiltered. */
+export const settingsBusClient: SettingsBusClient = {
+  emitChanged: emitSettingsChanged,
+  onChanged: (cb) => {
+    const name = eventName()
+    const onEv = (e: Event) => {
+      const d = (e as CustomEvent<{ domain?: string }>).detail?.domain
+      if (d) cb(d)
+    }
+    window.addEventListener(name, onEv)
+    return () => window.removeEventListener(name, onEv)
+  },
 }

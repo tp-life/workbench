@@ -61,7 +61,7 @@ export {
 } from './services/hostUI'
 export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, type SlotEntry } from './broker'
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
-export { SlotActionBar, SlotCardHost } from './SlotHost'
+export { SlotActionBar, SlotCardHost, type SlotActionBarProps, type SlotCardHostProps } from './SlotHost'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export type { SyncSettingsPaneProps, SyncModuleMeta, SyncModuleCopy, SyncPaneCopy, SyncSettings, SyncConflictView } from './SyncSettingsPane'
 export { aiApi, streamSSE, streamEvents, MODEL_PRESETS, TTS_PRESETS, type AIVoicePreviewer, type AISettings, type AIProvider, type AIMessage } from './ai'
@@ -224,8 +224,9 @@ export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
 }
 
 /**
- * A workbench app for a distribution that brings its own plugin slot host (and, optionally, its own
- * settings center): the kernel's slot card port is left out of its bundle.
+ * A workbench app whose plugin cards mount through PluginMount (the plugin runtime talks to the
+ * broker directly), for a distribution that configures its own services first: the kernel's slot
+ * card port is left out of its bundle.
  */
 export function createWorkbenchHost(options: CreateWorkbenchOptions) {
   return createApp(options)
