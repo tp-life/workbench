@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
 import { Bookmark, FileText, Loader2, NotebookPen, Puzzle, Sparkles } from 'lucide-react'
 import type { ActionSlotContribution, CardSlotContribution, CleanupFn, WorkbenchModuleContext } from '@workbench/sdk'
-import type { WorkbenchBrokerRuntime } from './broker'
+import { getSlotHostBroker } from './slotBroker'
 import { hostToast } from './services/hostUI'
 import { PluginMount } from './plugins/PluginMount'
 import { usePlugins, type MountFn } from './plugins/store'
@@ -13,12 +13,7 @@ import { usePlugins, type MountFn } from './plugins/store'
  * contributes to the slot.
  */
 
-let shellBroker: WorkbenchBrokerRuntime | null = null
-
-/** Set by the shell: the broker slot hosts read. */
-export function setSlotHostBroker(b: WorkbenchBrokerRuntime) {
-  shellBroker = b
-}
+export { setSlotHostBroker } from './slotBroker'
 
 /** An action entry as the broker holds it: SDK contributions (run gets the contributor's ctx) or a host's own. */
 type ActionEntry<T> = Omit<ActionSlotContribution<T>, 'run'> & { title?: string; run: (payload: T, ctx?: WorkbenchModuleContext) => unknown }
@@ -30,7 +25,7 @@ type CardEntry<T> = PluginCardEntry | CardSlotContribution<T>
 const noop = () => {}
 
 function useSlotEntries<T>(kind: 'actions' | 'cards', slot: string, payload: unknown, ctx?: WorkbenchModuleContext): T[] {
-  const rt = shellBroker
+  const rt = getSlotHostBroker()
   const [, bump] = useReducer((n: number) => n + 1, 0)
   useEffect(() => (rt ? rt.subscribe(bump) : ctx ? ctx.slots.subscribe(bump) : noop), [rt, ctx])
   useEffect(() => rt?.touchSlot(slot), [rt, slot])

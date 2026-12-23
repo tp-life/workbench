@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { ConfirmOptions, HostUIApi, RouteTarget, ToastOptions } from '@workbench/sdk'
-import { UIConfirmProvider, type DiscardConfirm } from '@workbench/ui'
+import type { ConfirmOptions, HostUIApi, ModalOptions, RouteTarget, ToastOptions } from '@workbench/sdk'
+import { Dialog, UIConfirmProvider, type DiscardConfirm } from '@workbench/ui'
 import type { MountFn } from '../plugins/store'
 import type { PluginInfo } from '../plugins/types'
 import { openLink, type UiLink } from './live'
@@ -71,9 +71,14 @@ export function configureHostUI(c: HostUIConfig) {
 
 // ---------------------------------------------------------------- delegate (outside React)
 
+interface HostModalState extends ModalOptions {
+  id: number
+}
+
 interface Delegate {
   setConfirm: (state: ConfirmState | null) => void
   setDrawer: (updater: HostDrawerState | null | ((prev: HostDrawerState | null) => HostDrawerState | null)) => void
+  setModals: (updater: (prev: HostModalState[]) => HostModalState[]) => void
   notify: (msg: string, opts?: boolean | NotifyOptions) => void
 }
 
@@ -147,6 +152,24 @@ export function hostOpenReactDrawer(opts: HostDrawerOptions): () => void {
   return openDrawerState(`drawer-${drawerSeq++}`, { title: opts.title, subtitle: opts.subtitle, width: clampDrawerWidth(opts.width), render: opts.render }, opts.onClose)
 }
 
+let modalSeq = 1
+
+/** ctx.ui.openModal: a centered modal rendered at the root; returns its close function. */
+export function hostOpenModal(opts: ModalOptions): () => void {
+  const d = active
+  if (!d) return () => {}
+  const id = modalSeq++
+  let closed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    d.setModals((prev) => prev.filter((m) => m.id !== id))
+    opts.onClose?.()
+  }
+  d.setModals((prev) => [...prev, { ...opts, id, onClose: close }])
+  return close
+}
+
 export function hostOpenPluginDrawer(
   plugin: PluginInfo,
   opts: { title: string; subtitle?: string; width?: number; onClose?: () => void; mount: MountFn<{ close: () => void }> },
@@ -180,6 +203,7 @@ export interface ShellHostUIApi extends HostUIApi {
   confirm(opts: HostConfirmOptions): Promise<HostConfirmResult>
   openDrawer(opts: HostDrawerOptions): () => void
   toast(opts: string | HostToastOptions): void
+  openModal(opts: ModalOptions): () => void
 }
 
 /** ctx.ui of every module and plugin (stable). */
@@ -187,6 +211,7 @@ export const hostUI: ShellHostUIApi = {
   confirm: hostConfirm,
   openDrawer: hostOpenReactDrawer,
   toast: hostToast,
+  openModal: hostOpenModal,
 }
 
 // ---------------------------------------------------------------- provider
@@ -295,8 +320,9 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
     [],
   )
   const [drawerState, setDrawerState] = useState<HostDrawerState | null>(null)
+  const [modals, setModals] = useState<HostModalState[]>([])
   useEffect(() => {
-    const d: Delegate = { setConfirm: setConfirmState, setDrawer: setDrawerState, notify }
+    const d: Delegate = { setConfirm: setConfirmState, setDrawer: setDrawerState, setModals, notify }
     active = d
     return () => {
       if (active === d) active = null
@@ -310,8 +336,21 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
         {children}
         <ToastStack toasts={toasts} onDismiss={dismissToast} onOpenLink={openToastLink} onPause={pauseToasts} onResume={resumeToasts} />
         <HostDrawer state={drawerState} onClose={() => setDrawerState(null)} />
+        {modals.map((m) => (
+          <HostModal key={m.id} state={m} />
+        ))}
         <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
       </UIConfirmProvider>
     </HostUICtx.Provider>
+  )
+}
+
+/** One ctx.ui.openModal modal (its onClose removes it from the stack). */
+function HostModal({ state }: { state: HostModalState }) {
+  const close = state.onClose || (() => {})
+  return (
+    <Dialog title={state.title} description={state.description} maxWidth={state.width ?? 560} onClose={close}>
+      {state.render({ close })}
+    </Dialog>
   )
 }
