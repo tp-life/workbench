@@ -34,6 +34,31 @@ export function configureRouting(c: RoutingConfig) {
   cfg = { ...cfg, ...c }
 }
 
+/** A module ID whose pages live in another module: "deploy" → "projects", or with a fixed tab. */
+export type RouteAlias = string | { module: string; tab?: string }
+
+/**
+ * Addresses of merged or renamed modules (createWorkbenchApp routeAliases): "#<alias>/<tab>" opens
+ * the target module (on the alias's tab when "<tab>" is empty) and canonicalModule maps the alias.
+ * Resolvers configured before keep precedence.
+ */
+export function addRouteAliases(aliases: Record<string, RouteAlias>) {
+  const prev = cfg.resolveAlias
+  const target = (a: RouteAlias) => (typeof a === 'string' ? { module: a, tab: '' } : { module: a.module, tab: a.tab || '' })
+  cfg = {
+    ...cfg,
+    mergedInto: { ...cfg.mergedInto, ...Object.fromEntries(Object.entries(aliases).map(([k, a]) => [k, target(a).module])) },
+    resolveAlias: (first, second) => {
+      const hit = prev?.(first, second)
+      if (hit) return hit
+      const a = aliases[first]
+      if (!a) return null
+      const t = target(a)
+      return { module: t.module, tab: second || t.tab }
+    },
+  }
+}
+
 const knownModules = (): readonly string[] => cfg.modules?.() ?? []
 
 /** Whether the distribution told the router its module IDs. */

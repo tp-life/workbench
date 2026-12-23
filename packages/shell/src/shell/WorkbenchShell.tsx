@@ -19,7 +19,7 @@ import { LiveProvider, notifyModuleMounted, openLink, openPanelEvent, useLive, u
 import { AudioPlayerProvider } from '../services/media/audio'
 import { VideoPlayerProvider } from '../services/media/video'
 import { startPolling } from '../services/polling'
-import { canonicalModule, isKnownModule, locationEvent, readHash, writeHash } from '../services/routing'
+import { canonicalModule, isKnownModule, locationEvent, readHash, writeHash, type RouteAlias } from '../services/routing'
 import { useThemeController } from '../theme'
 import { PluginPages, PluginRuntimeBridge, RightDockHost } from '../plugins/PluginHost'
 import { pagePlugins, usePlugins } from '../plugins/store'
@@ -47,6 +47,11 @@ export interface ConnectorsCenterProps {
 export interface WorkbenchShellOptions {
   /** Module declarations, in default sidebar order. */
   modules: WorkbenchModuleUI[]
+  /**
+   * Merged or renamed module IDs: "#deploy/hosts" opens projects (createWorkbenchApp; a distribution
+   * that configures routing itself may keep its own resolver).
+   */
+  routeAliases?: Record<string, RouteAlias>
   /** Brand of the app (fetched from /api/brand when not given in full). */
   brand?: Partial<BrandPayload>
   /** The capability & slot broker (default: one owned by the shell). */

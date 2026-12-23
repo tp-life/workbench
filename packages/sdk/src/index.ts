@@ -420,6 +420,9 @@ export interface WorkbenchPageProps {
   onClearRef?: () => void
 }
 
+/** A module's rail / palette metadata: what a host needs to list it without loading its code. */
+export type WorkbenchModuleMeta = Pick<WorkbenchModuleUI, 'id' | 'title' | 'subtitle' | 'icon' | 'iconComponent' | 'group' | 'isNew' | 'mergedInto' | 'color'>
+
 export interface WorkbenchModuleUI {
   id: string
   title: string

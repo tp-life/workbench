@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { LayoutGrid } from 'lucide-react'
 import '@workbench/ui/styles.css'
 import type { BrandPayload, WorkbenchModuleUI } from '@workbench/sdk'
-import { configureRouting, routingHasModules } from './services/routing'
+import { addRouteAliases, configureRouting, routingHasModules } from './services/routing'
 import { configureShellHost } from './services/host'
 import { configureShellModules, shellModulesConfigured } from './layout/modules'
 import { registerHomeBlock, type ColumnSpan } from './home/registry'
@@ -233,6 +233,9 @@ function createApp(options: CreateWorkbenchOptions) {
   if (options.keyPrefix) configureShellHost({ keyPrefix: options.keyPrefix })
   // The modules' pages are the shell's routes ("#<id>/<tab>").
   if (!routingHasModules()) configureRouting({ modules: () => ['home', ...modules.map((m) => m.id)] })
+  // Declared merges (mergedInto) and the distribution's aliases.
+  const merged = Object.fromEntries(modules.filter((m) => m.mergedInto).map((m) => [m.id, m.mergedInto as string]))
+  if (Object.keys(merged).length || options.routeAliases) addRouteAliases({ ...merged, ...options.routeAliases })
   deriveShellModules(modules, options.sidebarGroups)
   const shellOptions: WorkbenchShellOptions = {
     ...options,
@@ -274,6 +277,7 @@ function createApp(options: CreateWorkbenchOptions) {
 // ---------------------------------------------------------------- shell services (kernel v0.4)
 export { authLostEvent, configureShellHost, isDesktop, pageNotificationsEnabled, shellApi, wsUrl, type ApiFetch, type ApiInit as ShellApiInit, type ShellHostConfig } from './services/host'
 export {
+  addRouteAliases,
   canonicalModule,
   configureRouting,
   initialTab,
@@ -285,6 +289,7 @@ export {
   readHash,
   setKnownPluginPages,
   writeHash,
+  type RouteAlias,
   type RouteParts,
   type RoutingConfig,
 } from './services/routing'
