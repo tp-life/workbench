@@ -12,7 +12,7 @@ Zero-business-coupling, white-label Go + React/Tailwind host kernel for building
   - Declarative home layout & catalog engine (`workspace`)
   - Permissioned cross-module Capability & Slot Broker (`broker`, `extensions`)
   - HTTP shell with DNS-rebinding/CSRF guards, trusted proxies, login rate limiter, idempotency middleware (`core`, `httpx`)
-  - Blank Host binary (`cmd/workbench-host`) with embedded SPA (`webui/dist`, < 250 KiB gzipped)
+  - Blank Host binary (`cmd/workbench-host`) with embedded SPA (`webui/dist`, < 260 KiB gzipped)
 - **Frontend Kernel Packages (`packages/`)**:
   - `@workbench/sdk` — TypeScript contracts (`WorkbenchModuleUI`, `WorkbenchModuleContext`, capabilities, slots, events)
   - `@workbench/ui` — Shared UI kit, motion hooks, and Tailwind v4 design tokens (`styles.css`)

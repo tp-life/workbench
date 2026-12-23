@@ -144,8 +144,37 @@ type DynamicConnector struct {
 	GrantedPerms []string          `json:"granted_perms"`
 	GrantedHosts []string          `json:"granted_hosts"`
 	InstallHints json.RawMessage   `json:"install_hints"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
+	// Managed connectors (workbench-managed-v1; synced so other devices can offer to install the
+	// same program): RuntimeMode is "managed" ("" = external), InstallSource github |
+	// local_archive, SourceRepo the GitHub owner/name, InstalledVersion the last version installed
+	// by any device. Binaries, ports / sockets, runtime tokens and PIDs never leave the device.
+	RuntimeMode      string    `json:"runtime_mode"`
+	InstallSource    string    `json:"install_source"`
+	SourceRepo       string    `json:"source_repo"`
+	InstalledVersion string    `json:"installed_version"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// Runtime modes and install sources of a registration.
+const (
+	RuntimeModeManaged        = "managed"
+	InstallSourceGitHub       = "github"
+	InstallSourceLocalArchive = "local_archive"
+)
+
+// ManagedLocal is this device's install of a managed connector (never synced).
+type ManagedLocal struct {
+	Version     string        `json:"version"`
+	Dir         string        `json:"dir"` // installed package directory (<tools>/<id>/<version>)
+	Bin         string        `json:"bin"` // executable, relative to Dir
+	Source      string        `json:"source"`
+	Repo        string        `json:"repo,omitempty"`
+	Tag         string        `json:"tag,omitempty"`
+	Asset       string        `json:"asset,omitempty"`
+	SHA256      string        `json:"sha256,omitempty"`
+	InstalledAt time.Time     `json:"installed_at"`
+	Previous    *ManagedLocal `json:"previous,omitempty"` // kept for rollback
 }
 
 // DynamicConnectorLocal is this device's state for one connector (never synced).
@@ -166,7 +195,9 @@ type DynamicConnectorLocal struct {
 	PendingPerms      []string        `json:"pending_perms"`
 	PendingHosts      []string        `json:"pending_hosts"`
 	ManifestFetchedAt *time.Time      `json:"manifest_fetched_at,omitempty"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	// Managed is the installed package when RuntimeMode is managed.
+	Managed   *ManagedLocal `json:"managed,omitempty"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 // DynamicConnectorSyncID is the sync entity ID of a connector registration (natural key).
@@ -193,6 +224,10 @@ CREATE TABLE IF NOT EXISTS dynamic_connectors (
 	granted_perms_json   TEXT NOT NULL DEFAULT '[]',
 	granted_hosts_json   TEXT NOT NULL DEFAULT '[]',
 	install_hints_json   TEXT NOT NULL DEFAULT '{}',
+	runtime_mode         TEXT NOT NULL DEFAULT '',
+	install_source       TEXT NOT NULL DEFAULT '',
+	source_repo          TEXT NOT NULL DEFAULT '',
+	installed_version    TEXT NOT NULL DEFAULT '',
 	created_at           DATETIME NOT NULL,
 	updated_at           DATETIME NOT NULL
 );
@@ -213,9 +248,31 @@ CREATE TABLE IF NOT EXISTS dynamic_connector_local (
 	pending_perms_json   TEXT NOT NULL DEFAULT '[]',
 	pending_hosts_json   TEXT NOT NULL DEFAULT '[]',
 	manifest_fetched_at  DATETIME,
+	managed_json         TEXT NOT NULL DEFAULT '',
 	updated_at           DATETIME NOT NULL
 );`)
-	return err
+	if err != nil {
+		return err
+	}
+	// v0.5: managed connector columns on tables created by earlier kernels.
+	for _, c := range []struct{ table, col, def string }{
+		{"dynamic_connectors", "runtime_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"dynamic_connectors", "install_source", "TEXT NOT NULL DEFAULT ''"},
+		{"dynamic_connectors", "source_repo", "TEXT NOT NULL DEFAULT ''"},
+		{"dynamic_connectors", "installed_version", "TEXT NOT NULL DEFAULT ''"},
+		{"dynamic_connector_local", "managed_json", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('`+c.table+`') WHERE name=?`, c.col).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.col + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- helpers
@@ -287,16 +344,29 @@ func normalizeDynamicConnector(c *DynamicConnector) {
 	c.GrantedPerms = NormStringSet(c.GrantedPerms)
 	c.GrantedHosts = NormStringSet(c.GrantedHosts)
 	c.InstallHints = json.RawMessage(compactRaw(c.InstallHints, "{}"))
+	if c.RuntimeMode != RuntimeModeManaged {
+		c.RuntimeMode, c.InstallSource, c.SourceRepo, c.InstalledVersion = "", "", "", ""
+	} else {
+		c.Scope = ConnectorScopePerDevice
+		if c.InstallSource != InstallSourceGitHub {
+			c.InstallSource = InstallSourceLocalArchive
+		}
+		if !repoRe.MatchString(c.SourceRepo) {
+			c.SourceRepo = ""
+		}
+		c.InstalledVersion = strings.TrimSpace(c.InstalledVersion)
+	}
 }
 
 const dynConnCols = `id, name, scope, expected_manifest_id, base_url, manifest_path, auth_type, auth_settings_json,
-	secrets_enc, granted_perms_json, granted_hosts_json, install_hints_json, created_at, updated_at`
+	secrets_enc, granted_perms_json, granted_hosts_json, install_hints_json, runtime_mode, install_source, source_repo,
+	installed_version, created_at, updated_at`
 
 func (s *SQLStore) scanDynamicConnector(sc scanner) (*DynamicConnector, error) {
 	var c DynamicConnector
 	var authJSON, secEnc, perms, hosts, hints string
 	if err := sc.Scan(&c.ID, &c.Name, &c.Scope, &c.ExpectedManifestID, &c.BaseURL, &c.ManifestPath, &c.AuthType, &authJSON,
-		&secEnc, &perms, &hosts, &hints, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&secEnc, &perms, &hosts, &hints, &c.RuntimeMode, &c.InstallSource, &c.SourceRepo, &c.InstalledVersion, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return nil, err
 	}
 	c.AuthSettings = jsonMap(authJSON)
@@ -356,14 +426,16 @@ func (s *SQLStore) writeDynamicConnector(c DynamicConnector) error {
 		c.CreatedAt = now
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO dynamic_connectors (`+dynConnCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO dynamic_connectors (`+dynConnCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, scope=excluded.scope, expected_manifest_id=excluded.expected_manifest_id,
 			base_url=excluded.base_url, manifest_path=excluded.manifest_path, auth_type=excluded.auth_type,
 			auth_settings_json=excluded.auth_settings_json, secrets_enc=excluded.secrets_enc,
 			granted_perms_json=excluded.granted_perms_json, granted_hosts_json=excluded.granted_hosts_json,
-			install_hints_json=excluded.install_hints_json, updated_at=excluded.updated_at`,
+			install_hints_json=excluded.install_hints_json, runtime_mode=excluded.runtime_mode, install_source=excluded.install_source,
+			source_repo=excluded.source_repo, installed_version=excluded.installed_version, updated_at=excluded.updated_at`,
 		c.ID, c.Name, c.Scope, c.ExpectedManifestID, c.BaseURL, c.ManifestPath, c.AuthType, string(authJSON),
-		secEnc, jsonListString(c.GrantedPerms), jsonListString(c.GrantedHosts), string(c.InstallHints), c.CreatedAt, now)
+		secEnc, jsonListString(c.GrantedPerms), jsonListString(c.GrantedHosts), string(c.InstallHints),
+		c.RuntimeMode, c.InstallSource, c.SourceRepo, c.InstalledVersion, c.CreatedAt, now)
 	return err
 }
 
@@ -455,16 +527,22 @@ func (s *SQLStore) SyncDeleteDynamicConnector(id string) error {
 
 const dynLocalCols = `connector_id, enabled, trusted, trusted_url, override_base_url, runtime_mode, service_ref_json,
 	service_spec_json, dev_mode, cached_manifest_json, manifest_etag, manifest_sig, ui_nonce, pending_perms_json,
-	pending_hosts_json, manifest_fetched_at, updated_at`
+	pending_hosts_json, manifest_fetched_at, managed_json, updated_at`
 
 func scanDynamicConnectorLocal(sc scanner) (*DynamicConnectorLocal, error) {
 	var l DynamicConnectorLocal
 	var enabled, trusted, dev int
-	var ref, spec, manifest, pperms, phosts string
+	var ref, spec, manifest, pperms, phosts, managed string
 	var fetched sql.NullTime
 	if err := sc.Scan(&l.ConnectorID, &enabled, &trusted, &l.TrustedURL, &l.OverrideBaseURL, &l.RuntimeMode, &ref,
-		&spec, &dev, &manifest, &l.ManifestETag, &l.ManifestSig, &l.UINonce, &pperms, &phosts, &fetched, &l.UpdatedAt); err != nil {
+		&spec, &dev, &manifest, &l.ManifestETag, &l.ManifestSig, &l.UINonce, &pperms, &phosts, &fetched, &managed, &l.UpdatedAt); err != nil {
 		return nil, err
+	}
+	if managed != "" {
+		var ml ManagedLocal
+		if json.Unmarshal([]byte(managed), &ml) == nil && ml.Version != "" {
+			l.Managed = &ml
+		}
 	}
 	l.Enabled, l.Trusted, l.DevMode = enabled == 1, trusted == 1, dev == 1
 	if ref != "" {
@@ -518,8 +596,13 @@ func (s *SQLStore) SaveDynamicConnectorLocal(l DynamicConnectorLocal) error {
 	if l.ConnectorID == "" {
 		return errors.New("连接器 id 不能为空")
 	}
-	if l.RuntimeMode != "service" {
+	if l.RuntimeMode != "service" && l.RuntimeMode != RuntimeModeManaged {
 		l.RuntimeMode = "external"
+	}
+	managed := ""
+	if l.Managed != nil {
+		b, _ := json.Marshal(l.Managed)
+		managed = string(b)
 	}
 	if l.UINonce <= 0 {
 		l.UINonce = 1
@@ -529,16 +612,16 @@ func (s *SQLStore) SaveDynamicConnectorLocal(l DynamicConnectorLocal) error {
 		fetched = l.ManifestFetchedAt.UTC()
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO dynamic_connector_local (`+dynLocalCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO dynamic_connector_local (`+dynLocalCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(connector_id) DO UPDATE SET enabled=excluded.enabled, trusted=excluded.trusted, trusted_url=excluded.trusted_url,
 			override_base_url=excluded.override_base_url, runtime_mode=excluded.runtime_mode, service_ref_json=excluded.service_ref_json,
 			service_spec_json=excluded.service_spec_json, dev_mode=excluded.dev_mode, cached_manifest_json=excluded.cached_manifest_json,
 			manifest_etag=excluded.manifest_etag, manifest_sig=excluded.manifest_sig, ui_nonce=excluded.ui_nonce,
 			pending_perms_json=excluded.pending_perms_json, pending_hosts_json=excluded.pending_hosts_json,
-			manifest_fetched_at=excluded.manifest_fetched_at, updated_at=excluded.updated_at`,
+			manifest_fetched_at=excluded.manifest_fetched_at, managed_json=excluded.managed_json, updated_at=excluded.updated_at`,
 		l.ConnectorID, boolToInt(l.Enabled), boolToInt(l.Trusted), l.TrustedURL, l.OverrideBaseURL, l.RuntimeMode, compactRaw(l.ServiceRef, ""),
 		compactRaw(l.ServiceSpec, ""), boolToInt(l.DevMode), compactRaw(l.CachedManifest, ""), l.ManifestETag, l.ManifestSig, l.UINonce,
-		jsonListString(l.PendingPerms), jsonListString(l.PendingHosts), fetched, time.Now().UTC())
+		jsonListString(l.PendingPerms), jsonListString(l.PendingHosts), fetched, managed, time.Now().UTC())
 	return err
 }
 

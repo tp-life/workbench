@@ -836,6 +836,33 @@ export interface ConnectorInstallHints {
   services?: ConnectorServiceRefInfo[]
 }
 
+/** Managed connector process (workbench-managed-v1, supervised by the main process). */
+export interface ManagedProcessInfo {
+  state: 'starting' | 'running' | 'backoff' | 'crashed' | 'stopped'
+  pid?: number
+  transport?: 'unix' | 'tcp'
+  version?: string
+  restarts: number
+  recent_crashes: number
+  last_error?: string
+  started_at?: string
+  exited_at?: string
+}
+
+/** Managed part of a connector: synced source / version plus this device's install and process. */
+export interface ManagedConnectorInfo {
+  source: 'github' | 'local_archive'
+  repo?: string
+  installed_version?: string
+  local_version?: string
+  previous_version?: string
+  installed: boolean
+  allowed: boolean
+  process?: ManagedProcessInfo
+  installed_at?: string
+  data_dir?: string
+}
+
 export interface DynamicConnectorInfo {
   id: string
   name: string
@@ -849,12 +876,15 @@ export interface DynamicConnectorInfo {
   granted_perms: string[]
   granted_hosts: string[]
   install_hints: ConnectorInstallHints
+  /** "managed": installed from a package and run by the main process ("" / absent: external). */
+  runtime_mode?: 'managed'
+  managed?: ManagedConnectorInfo
   local_state: ConnectorLocalState
   trust_reason?: string
   effective_url: string
   local?: {
     override_base_url: string
-    runtime_mode: 'external' | 'service'
+    runtime_mode: 'external' | 'service' | 'managed'
     service_ref?: ConnectorServiceRefInfo
     dev_mode: boolean
     trusted_url: string

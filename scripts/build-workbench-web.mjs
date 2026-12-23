@@ -3,7 +3,7 @@
  * Builds the pure Workbench Host Kernel SPA (`webui/dist`), the standalone
  * StarterHub showcase SPA (`examples/starter-app/webui/dist`), and optional pilot apps
  * (such as `examples/schedule-workbench/webui/dist`) using the esbuild JS API + Tailwind CSS v4,
- * asserting that the pure kernel frontend stays strictly below the 250 KiB gzipped budget.
+ * asserting that the pure kernel frontend stays strictly below the 260 KiB gzipped budget.
  *
  * Compatible out-of-the-box with strict pnpm `.pnpm/` virtual-store layouts (where `esbuild`
  * is a transitive dependency of `vite` rather than hoisted into `node_modules/.bin`), standard
@@ -182,7 +182,9 @@ function extractTailwindCandidates(files) {
 
 const esbuild = ensureFrontendDepsAndLoadEsbuild()
 const twInfo = loadTailwindModule()
-const GZIP_BUDGET_BYTES = 250 * 1024 // 250 KiB strict kernel ceiling
+// 260 KiB strict kernel ceiling (250 until v0.5: the managed connector UI of the extension center,
+// workbench-managed-v1, added ~7 KiB in its own lazy chunk).
+const GZIP_BUDGET_BYTES = 260 * 1024
 
 const pathsMap = {
   '@workbench/sdk': ['./packages/sdk/src/index.ts'],

@@ -3,7 +3,7 @@
 //  1. Go kernel sources NEVER import flagship internal packages or heavy business libraries.
 //  2. No flagship business identifiers leak into non-test kernel Go code.
 //  3. packages/{sdk,ui,shell}/package.json NEVER depend on heavy business frontend packages.
-//  4. Blank Host embedded frontend bundle (`webui/dist/assets`) stays strictly < 250 KiB gzipped.
+//  4. Blank Host embedded frontend bundle (`webui/dist/assets`) stays strictly < 260 KiB gzipped.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -103,7 +103,7 @@ for (const pkgName of ['sdk', 'ui', 'shell']) {
   }
 }
 
-console.log('==> 3. Checking Blank Host embedded SPA budget (< 250 KiB gzipped)...')
+console.log('==> 3. Checking Blank Host embedded SPA budget (< 260 KiB gzipped)...')
 const distAssets = path.join(repoRoot, 'webui/dist/assets')
 if (!fs.existsSync(distAssets)) {
   fail('webui/dist/assets is missing')
@@ -113,8 +113,8 @@ if (!fs.existsSync(distAssets)) {
     gzBytes += zlib.gzipSync(fs.readFileSync(path.join(distAssets, f)), { level: 9 }).length
   }
   const gzKiB = gzBytes / 1024
-  console.log(`  Kernel Blank Host SPA gzipped size: ${gzKiB.toFixed(1)} KiB (limit: 250.0 KiB)`)
-  if (gzBytes > 250 * 1024) fail(`Kernel SPA gzipped bundle (${gzKiB.toFixed(1)} KiB) exceeds 250 KiB`)
+  console.log(`  Kernel Blank Host SPA gzipped size: ${gzKiB.toFixed(1)} KiB (limit: 260.0 KiB)`)
+  if (gzBytes > 260 * 1024) fail(`Kernel SPA gzipped bundle (${gzKiB.toFixed(1)} KiB) exceeds 260 KiB`)
 }
 
 if (violations > 0) {
