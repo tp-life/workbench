@@ -225,6 +225,18 @@ interface HostUIContextValue {
 
 const HostUICtx = createContext<HostUIContextValue | null>(null)
 
+/**
+ * The ctx.ui.openModal / openDrawer stack for HostModalOutlet. Kept apart from HostUICtx so opening a
+ * modal does not re-render every useHostUI() consumer.
+ */
+interface HostOverlaysValue {
+  modals: HostModalState[]
+  drawer: HostDrawerState | null
+  closeDrawer: () => void
+  registerOutlet: () => () => void
+}
+const HostOverlaysCtx = createContext<HostOverlaysValue | null>(null)
+
 export function useHostUI(): ShellHostUIApi {
   const v = useContext(HostUICtx)
   if (!v) throw new Error('useHostUI must be used inside HostUIProvider')
@@ -330,19 +342,49 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
   }, [notify])
 
   const value = useMemo<HostUIContextValue>(() => ({ ui: hostUI, notify, confirm: setConfirmState }), [notify])
+  // A HostModalOutlet inside the shell's providers (live events, features…) renders module modals and
+  // drawers there; without one they render here.
+  const [outlets, setOutlets] = useState(0)
+  const registerOutlet = useCallback(() => {
+    setOutlets((n) => n + 1)
+    return () => setOutlets((n) => n - 1)
+  }, [])
+  const closeDrawer = useCallback(() => setDrawerState(null), [])
+  const overlays = useMemo<HostOverlaysValue>(() => ({ modals, drawer: drawerState, closeDrawer, registerOutlet }), [modals, drawerState, closeDrawer, registerOutlet])
   return (
     <HostUICtx.Provider value={value}>
-      <UIConfirmProvider confirm={discardConfirm}>
-        {children}
-        <ToastStack toasts={toasts} onDismiss={dismissToast} onOpenLink={openToastLink} onPause={pauseToasts} onResume={resumeToasts} />
-        <HostDrawer state={drawerState} onClose={() => setDrawerState(null)} />
-        {modals.map((m) => (
-          <HostModal key={m.id} state={m} />
-        ))}
-        <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
-      </UIConfirmProvider>
+      <HostOverlaysCtx.Provider value={overlays}>
+        <UIConfirmProvider confirm={discardConfirm}>
+          {children}
+          <ToastStack toasts={toasts} onDismiss={dismissToast} onOpenLink={openToastLink} onPause={pauseToasts} onResume={resumeToasts} />
+          {outlets === 0 && <HostOverlayStack {...overlays} />}
+          <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
+        </UIConfirmProvider>
+      </HostOverlaysCtx.Provider>
     </HostUICtx.Provider>
   )
+}
+
+function HostOverlayStack({ modals, drawer, closeDrawer }: HostOverlaysValue) {
+  return (
+    <>
+      <HostDrawer state={drawer} onClose={closeDrawer} />
+      {modals.map((m) => (
+        <HostModal key={m.id} state={m} />
+      ))}
+    </>
+  )
+}
+
+/**
+ * Where ctx.ui.openModal / openDrawer content renders: put it inside the providers module UI relies on
+ * (WorkbenchShell does), so a contributed dialog can use live events, feature switches and the like.
+ */
+export function HostModalOutlet() {
+  const v = useContext(HostOverlaysCtx)
+  const register = v?.registerOutlet
+  useEffect(() => register?.(), [register])
+  return v ? <HostOverlayStack {...v} /> : null
 }
 
 /** One ctx.ui.openModal modal (its onClose removes it from the stack). */

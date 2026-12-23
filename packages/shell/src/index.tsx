@@ -37,6 +37,7 @@ export type { CapabilityBusPanelProps, CapabilityProbe } from './CapabilityBusPa
 export type { ModuleCollectionStat } from './ModuleDataPane'
 export {
   ConfirmModal,
+  HostModalOutlet,
   HostUIProvider,
   configureHostUI,
   hostConfirm,

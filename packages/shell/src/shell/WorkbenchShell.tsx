@@ -14,7 +14,7 @@ import { setCommandSearch, setCommands, useCommandRegistry, type ShellCommand, t
 import { ModuleDisabled } from '../services/components'
 import { FeaturesProvider, useFeatures } from '../services/features'
 import { authLostEvent, hostKey, shellApi } from '../services/host'
-import { HostUIProvider, hostUI, useHostNotify } from '../services/hostUI'
+import { HostModalOutlet, HostUIProvider, hostUI, useHostNotify } from '../services/hostUI'
 import { LiveProvider, notifyModuleMounted, openLink, openPanelEvent, useLive, useLiveEvent, type OpenPanelRequest } from '../services/live'
 import { AudioPlayerProvider } from '../services/media/audio'
 import { VideoPlayerProvider } from '../services/media/video'
@@ -931,6 +931,8 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
       {(options.floating || DEFAULT_FLOATING).map((F, i) => (
         <F key={i} />
       ))}
+      {/* Module modals / drawers (ctx.ui.openModal) render inside the shell's providers. */}
+      <HostModalOutlet />
     </>
   )
   for (const P of [...(options.providers || [])].reverse()) content = <P>{content}</P>
