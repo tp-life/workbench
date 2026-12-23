@@ -407,12 +407,8 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 
 func newDefaultBroker(app *App, resolved *ResolvedBrand) *broker.Broker {
 	return broker.New(
-		func(id string) bool {
-			if app.server == nil {
-				return true
-			}
-			return app.ModuleEnabled(id)
-		},
+		// Before the server exists (registration, tests) the feature registry still answers.
+		app.ModuleEnabled,
 		func() bool {
 			return !resolved.IsServer() || resolved.AllowExec
 		},

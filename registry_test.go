@@ -207,6 +207,35 @@ func TestRegisterHostContextAndLateBinding(t *testing.T) {
 	}
 }
 
+// The default broker answers from the feature registry before the server is built: a module that is
+// switched off must not look available to modules registering (or tests running) at that point.
+func TestBrokerFollowsFeaturesBeforeServer(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "reg-early", AppName: "RegEarly", DefaultAddr: "127.0.0.1:9612", DefaultDataDir: t.TempDir()},
+		WithFeatures(
+			features.Feature{ID: "reader", Title: "Reader", DefaultEnabled: true},
+			features.Feature{ID: "pages", Title: "Pages", DefaultEnabled: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	reader, pages := &readerMod{}, &pagesMod{}
+	if err := app.Register(reader, pages); err != nil {
+		t.Fatal(err)
+	}
+	if !pagesCreate.Available(app.Broker()) {
+		t.Fatal("pages.create.v1 should be available while pages is on")
+	}
+	if err := app.Features().Set("pages", false); err != nil {
+		t.Fatal(err)
+	}
+	if pagesCreate.Available(app.Broker()) {
+		t.Fatal("pages.create.v1 still available with pages off before the server was built")
+	}
+	if _, err := reader.saveAsPage("t"); !broker.IsUnavailable(err) {
+		t.Fatalf("disabled provider before server: %v", err)
+	}
+}
+
 func TestSyncRefreshEventsPublishedAfterMerge(t *testing.T) {
 	app, err := New(BrandConfig{AppID: "refresh-test", AppName: "RefreshTest", DefaultAddr: "127.0.0.1:9612", DefaultDataDir: t.TempDir()})
 	if err != nil {
