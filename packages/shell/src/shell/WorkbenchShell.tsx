@@ -19,12 +19,12 @@ import { LiveProvider, notifyModuleMounted, openLink, openPanelEvent, useLive, u
 import { AudioPlayerProvider } from '../services/media/audio'
 import { VideoPlayerProvider } from '../services/media/video'
 import { startPolling } from '../services/polling'
-import { canonicalModule, isKnownModule, locationEvent, readHash, writeHash, type RouteAlias } from '../services/routing'
+import { canonicalModule, isKnownModule, locationEvent, readHash, readSettingsRoute, settingsHref, writeHash, type RouteAlias } from '../services/routing'
 import { useThemeController } from '../theme'
 import { PluginPages, PluginRuntimeBridge, RightDockHost } from '../plugins/PluginHost'
 import { pagePlugins, usePlugins } from '../plugins/store'
 import type { PluginBrokerPort } from '../plugins/host'
-import type { KernelSettingsEnv, SettingsCenterProps, SettingsTab } from './KernelSettingsCenter'
+import type { KernelSettingsEnv, SettingsCenterConfig, SettingsCenterProps, SettingsTab } from '../settings/types'
 import { createModuleContext, moduleEventsClient, publishModuleEvent, setModuleContextResolver } from './moduleContext'
 import { configureShellPluginHost } from './pluginHost'
 import { LockScreen } from './LockScreen'
@@ -79,9 +79,11 @@ export interface WorkbenchShellOptions {
   normalizeSettingsTab?: (tab?: string) => string
   /** Called with every auth status the shell reads (also while locked). */
   onAuthStatus?: (status: any) => void
-  /** The settings center (createWorkbenchApp default: the kernel's, which reads `env`). */
+  /** The settings center (default: the kernel's, which reads `env`). */
   SettingsCenter?: ComponentType<SettingsCenterProps & { env: KernelSettingsEnv }>
-  /** Extra tabs of the kernel settings center. */
+  /** The distribution's tabs, general-tab cards, module panes and password endpoint of the settings center. */
+  settings?: SettingsCenterConfig
+  /** Extra tabs of the settings center (same as settings.tabs). */
   settingsTabs?: SettingsTab[]
   /** The extensions / connectors center (default: the settings center's extensions tab). */
   ConnectorsCenter?: ComponentType<ConnectorsCenterProps>
@@ -567,13 +569,36 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
   // Auth & settings
   const [authStatus, setAuthStatus] = useState<any | null>(null)
   const [authChecked, setAuthChecked] = useState(false)
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<string>('general')
-  const [settingsFocus, setSettingsFocus] = useState<string>('')
+  // "#settings/<tab>[/<focus>]" opens the settings center over the current module; while it is open
+  // the address follows its tab, and closing it restores the address it was opened from.
+  const [settingsOpen, setSettingsOpen] = useState(() => !!readSettingsRoute())
+  const [settingsTab, setSettingsTab] = useState<string>(() => readSettingsRoute()?.tab || 'general')
+  const [settingsFocus, setSettingsFocus] = useState<string>(() => readSettingsRoute()?.focus || '')
   const [settingsLoaded, setSettingsLoaded] = useState(false)
   useEffect(() => {
     if (settingsOpen) setSettingsLoaded(true)
   }, [settingsOpen])
+  const settingsReturn = useRef<string | null>(null)
+  const openSettings = useCallback((tab: string, focus = '') => {
+    if (!readSettingsRoute()) settingsReturn.current = window.location.hash
+    setSettingsTab(tab || 'general')
+    setSettingsFocus(focus)
+    setSettingsOpen(true)
+  }, [])
+  useEffect(() => {
+    const onHash = () => {
+      const r = readSettingsRoute()
+      if (r) openSettings(r.tab, r.focus)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [openSettings])
+  const onSettingsTab = useCallback((tab: string) => {
+    const next = settingsHref(tab)
+    if (window.location.hash === next) return
+    if (!readSettingsRoute()) settingsReturn.current = window.location.hash
+    window.history.replaceState(null, '', next)
+  }, [])
   const [connectorsOpen, setConnectorsOpen] = useState<{ focus?: string } | null>(null)
 
   // Module manifests: which connector modules exist and are enabled (polled for health dots).
@@ -664,21 +689,16 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
       const req = (e as CustomEvent<OpenPanelRequest>).detail
       if (!req) return
       if (req.kind === 'settings') {
-        setSettingsTab(options.normalizeSettingsTab ? options.normalizeSettingsTab(req.tab) : req.tab || 'general')
-        setSettingsFocus(req.ref || '')
-        setSettingsOpen(true)
+        openSettings(options.normalizeSettingsTab ? options.normalizeSettingsTab(req.tab) : req.tab || 'general', req.ref || '')
       } else if (req.kind === 'connectors') {
         if (options.ConnectorsCenter) setConnectorsOpen({ focus: req.ref })
-        else {
-          setSettingsTab('extensions')
-          setSettingsOpen(true)
-        }
+        else openSettings('extensions')
       }
     }
     const ev = openPanelEvent()
     window.addEventListener(ev, onOpenPanel)
     return () => window.removeEventListener(ev, onOpenPanel)
-  }, [options.ConnectorsCenter, options.normalizeSettingsTab])
+  }, [options.ConnectorsCenter, options.normalizeSettingsTab, openSettings])
 
   const onAuthStatus = options.onAuthStatus
   useEffect(() => {
@@ -690,10 +710,7 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
   // ⌘K palette
   const [cmdOpen, setCmdOpen] = useState(false)
   const cmdPresence = usePresence(cmdOpen, 140)
-  const openPanelSettings = useCallback((tab?: string) => {
-    setSettingsTab(tab || 'general')
-    setSettingsOpen(true)
-  }, [])
+  const openPanelSettings = useCallback((tab?: string) => openSettings(tab || 'general'), [openSettings])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -799,6 +816,21 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
       .catch(() => {})
   }, [options.extensions])
 
+  const settingsEnv = useMemo<KernelSettingsEnv>(
+    () => ({
+      brand,
+      modules: options.modules,
+      broker,
+      extraTabs: options.settingsTabs || [],
+      extensions,
+      events: moduleEventsClient,
+      makeContext: ctxFor,
+      config: options.settings || {},
+      hasConnectorsCenter: !!options.ConnectorsCenter,
+    }),
+    [brand, options.modules, broker, options.settingsTabs, extensions, ctxFor, options.settings, options.ConnectorsCenter],
+  )
+
   const handleLogin = async (password: string) => {
     await shellApi('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) })
     const wasSetup = Boolean(authStatus?.setup_required)
@@ -831,9 +863,15 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
       setSettingsOpen(false)
       setSettingsTab('general')
       setSettingsFocus('')
+      if (readSettingsRoute()) {
+        const back = settingsReturn.current ?? (module === HOME ? '' : `#${module}`)
+        window.history.replaceState(null, '', back || window.location.pathname + window.location.search)
+      }
+      settingsReturn.current = null
     },
     onUpdated: refreshAuth,
     onNotify: notify,
+    onTabChange: onSettingsTab,
   }
 
   let content: ReactNode = (
@@ -866,7 +904,7 @@ function ShellRoot({ options, brand: initialBrand }: { options: WorkbenchShellOp
         <Suspense fallback={null}>
           <Settings
             {...settingsProps}
-            env={{ brand, modules: options.modules, broker, extraTabs: options.settingsTabs || [], extensions, events: moduleEventsClient, makeContext: ctxFor }}
+            env={settingsEnv}
           />
         </Suspense>
       )}

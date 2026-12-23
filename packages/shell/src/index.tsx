@@ -9,18 +9,31 @@ import { configureShellHost } from './services/host'
 import { configureShellModules, shellModulesConfigured } from './layout/modules'
 import { registerHomeBlock, type ColumnSpan } from './home/registry'
 import { WorkbenchShell, type WorkbenchShellOptions } from './shell/WorkbenchShell'
-import type { SettingsTab } from './shell/KernelSettingsCenter'
+import type { SettingsTab } from './settings/types'
 import { contextResolver, iconByName } from './shell/moduleContext'
 import { kernelBrokerPort } from './plugins/brokerPort'
 
 export { WorkbenchShell, openTerminalEvent, type ConnectorsCenterProps, type OpenTerminalRequest, type WorkbenchShellOptions } from './shell/WorkbenchShell'
-// The kernel settings center is the shell's lazy default (no static export, so distributions with their own skip its chunk).
-export type { KernelSettingsEnv, SettingsCenterProps, SettingsTab } from './shell/KernelSettingsCenter'
+// The settings center is the shell's lazy default (SettingsCenterLazy; its code stays in its own chunk).
+export type {
+  KernelSettingsEnv,
+  ModuleSettingsDef,
+  PanelPasswordApi,
+  SettingsBadge,
+  SettingsCenterConfig,
+  SettingsCenterProps,
+  SettingsPaneProps,
+  SettingsTab,
+  SettingsVisibilityEnv,
+} from './settings/types'
+export { readSettingsRoute, settingsHref, SETTINGS_ROUTE } from './services/routing'
 export { CornerDock } from './shell/CornerDock'
 export { LockScreen } from './shell/LockScreen'
 export { createModuleContext, moduleContextFor } from './shell/moduleContext'
-export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
-export { ModuleDataPane, type ModuleCollectionStat } from './ModuleDataPane'
+// The settings panes themselves are in the "@workbench/shell/settings" entry (kept out of main bundles).
+export { tokenApi, type APIToken, type APITokenScope } from './services/apiTokens'
+export type { APITokensPaneProps } from './APITokensPane'
+export type { ModuleCollectionStat } from './ModuleDataPane'
 export {
   ConfirmModal,
   HostUIProvider,
@@ -48,22 +61,10 @@ export {
 export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, type SlotEntry } from './broker'
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
 export { SlotActionBar, SlotCardHost } from './SlotHost'
-export { CapabilityBusPanel } from './CapabilityBusPanel'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
-export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
-export {
-  AISettingsPane,
-  aiApi,
-  streamSSE,
-  streamEvents,
-  MODEL_PRESETS,
-  TTS_PRESETS,
-  type AISettingsPaneProps,
-  type AIVoicePreviewer,
-  type AISettings,
-  type AIProvider,
-  type AIMessage,
-} from './AISettingsPane'
+export type { SyncSettingsPaneProps, SyncModuleMeta } from './SyncSettingsPane'
+export { aiApi, streamSSE, streamEvents, MODEL_PRESETS, TTS_PRESETS, type AIVoicePreviewer, type AISettings, type AIProvider, type AIMessage } from './ai'
+export type { AISettingsPaneProps } from './AISettingsPane'
 export {
   applyThemeToDom,
   getSystemTheme,
@@ -209,20 +210,21 @@ function registerDeclaredHomeBlocks(modules: WorkbenchModuleUI[], ctxFor: (id: s
   }
 }
 
-// The kernel settings center, a lazy chunk (createWorkbenchApp's default only).
-const KernelSettingsDefault = /*#__PURE__*/ lazy(() => import('./shell/KernelSettingsCenter').then((m) => ({ default: m.KernelSettingsCenter })))
+/** The settings center as a lazy component (its own chunk; the shell renders it inside Suspense). */
+export const SettingsCenterLazy = /*#__PURE__*/ lazy(() => import('./settings/SettingsCenter').then((m) => ({ default: m.SettingsCenter })))
 
 /**
- * A workbench app with the kernel's settings center and plugin slot cards: give it module declarations
- * (and optionally brand, settings tabs, overlays…) and mount it.
+ * A workbench app with the kernel's plugin slot cards: give it module declarations (and optionally
+ * brand, settings tabs, overlays…) and mount it. Backend modules outside the feature catalog get a
+ * switch in the settings center.
  */
 export function createWorkbenchApp(options: CreateWorkbenchOptions = {}) {
-  return createApp({ SettingsCenter: KernelSettingsDefault, pluginBrokerPort: kernelBrokerPort, ...options })
+  return createApp({ pluginBrokerPort: kernelBrokerPort, ...options, settings: { manifestSwitches: true, ...options.settings } })
 }
 
 /**
- * A workbench app for a distribution that brings its own settings center (and, optionally, its own
- * plugin slot host): the kernel's are left out of its bundle.
+ * A workbench app for a distribution that brings its own plugin slot host (and, optionally, its own
+ * settings center): the kernel's slot card port is left out of its bundle.
  */
 export function createWorkbenchHost(options: CreateWorkbenchOptions) {
   return createApp(options)
@@ -238,6 +240,7 @@ function createApp(options: CreateWorkbenchOptions) {
   if (Object.keys(merged).length || options.routeAliases) addRouteAliases({ ...merged, ...options.routeAliases })
   deriveShellModules(modules, options.sidebarGroups)
   const shellOptions: WorkbenchShellOptions = {
+    SettingsCenter: SettingsCenterLazy,
     ...options,
     modules,
     settingsTabs: options.settingsTabs || options.extraSettingsTabs,

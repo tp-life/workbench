@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUpRight, Sparkles } from 'lucide-react'
 import { Pill } from '@workbench/ui'
-import { aiApi, type AISettings } from './AISettingsPane'
+import { aiApi, type AISettings } from './ai'
 import { useShellChrome } from './services/chrome'
 import { useLiveEvent } from './services/live'
 import { useSettingsChanged } from './services/settingsBus'

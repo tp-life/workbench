@@ -79,6 +79,7 @@ export function setKnownPluginPages(ids: string[]) {
 }
 
 export function isPluginModule(id: string): boolean {
+  if (id === SETTINGS_ROUTE) return false
   if (knownModules().includes(id) || (cfg.mergedInto && id in cfg.mergedInto) || cfg.resolveAlias?.(id, '')) return false
   return pluginIds ? pluginIds.has(id) : PLUGIN_ID_RE.test(id)
 }
@@ -95,10 +96,29 @@ function safeDecode(s: string): string {
   }
 }
 
+/** First segment of settings center addresses: "#settings/<tab>[/<focus>]". */
+export const SETTINGS_ROUTE = 'settings'
+
+/** The settings center address, if the current one is "#settings/…" (tab '' means the default tab). */
+export function readSettingsRoute(): { tab: string; focus?: string } | null {
+  const raw = window.location.hash.replace(/^#\/?/, '')
+  const [first, second = '', ...rest] = raw.split('/')
+  if (first !== SETTINGS_ROUTE) return null
+  const focus = rest.join('/')
+  return { tab: safeDecode(second), focus: focus ? safeDecode(focus) : undefined }
+}
+
+/** Address of a settings tab ("#settings/sync", "#settings/module:notes"). */
+export function settingsHref(tab: string, focus?: string): string {
+  return `#${SETTINGS_ROUTE}/${encodeURIComponent(tab).replace(/%3A/gi, ':')}${focus ? '/' + encodeURIComponent(focus) : ''}`
+}
+
 /** Parses the address: "#local/services" → whatever the distribution's alias says, "#notes/abc" → notes, "abc". */
 export function readHash(): RouteParts {
   const raw = window.location.hash.replace(/^#\/?/, '')
   const [first, second = ''] = raw.split('/')
+  // The settings center is a dialog over the current module, not a module.
+  if (first === SETTINGS_ROUTE) return { module: null, tab: '' }
   const alias = cfg.resolveAlias?.(first, second)
   if (alias) return alias
   if (knownModules().includes(first)) return { module: first, tab: second }

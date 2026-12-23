@@ -15,6 +15,10 @@
     "./standalone": {
       "types": "./dist/standalone.d.ts",
       "import": "./dist/standalone.js"
+    },
+    "./settings": {
+      "types": "./dist/settings.d.ts",
+      "import": "./dist/settings.js"
     }
   },
   "files": [
