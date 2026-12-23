@@ -1,6 +1,7 @@
 import type {
   ActionSlotContribution,
   BrokerCapabilityStatus,
+  BrokerSlotTopology,
   BrokerTopologySnapshot,
   CapabilityBrokerClient,
   CardSlotContribution,
@@ -8,6 +9,19 @@ import type {
   SlotRegistryClient,
   WorkbenchModuleContext,
 } from '@workbench/sdk'
+import { shellApi } from './services/host'
+
+/*
+ * Frontend capability & slot broker (one per shell). Unifies:
+ * 1. Backend capabilities & slots (GET /api/broker/v1/topology, POST /api/broker/v1/call)
+ * 2. Frontend / plugin local capabilities (provide)
+ * 3. Level 1 action slots and Level 2 card slots (contributeAction / contributeCard)
+ * 4. Demand-driven lazy activation (onCapability:<id>, onSlot:<id>) for Manifest v2 plugins.
+ *
+ * Two faces over the same state: the per-module SDK clients (clientFor / slotsFor, bound to the
+ * module's context), and the raw host surface (provide / call / contributeAction / getActions /
+ * getSnapshot) a distribution's own shell code and the plugin runtime use directly.
+ */
 
 export type RemoteCapabilityInfo = BrokerCapabilityStatus
 
@@ -16,12 +30,22 @@ type LocalHandler = {
   title?: string
   description?: string
   effect?: 'read' | 'write'
-
   callCount: number
   lastCalledAt?: string
   lastCaller?: string
   consumers: Set<string>
-  fn: (input: any, meta: { callerId: string; signal?: AbortSignal }) => Promise<any> | any
+  fn: (input: any, meta: { callerId: string; signal: AbortSignal }) => Promise<any> | any
+}
+
+/** What the broker needs to know about any slot contribution; the rest is the slot host's business. */
+export interface SlotEntry<TPayload = any> {
+  id: string
+  contributorId: string
+  target: string
+  label?: string
+  title?: string
+  icon?: string
+  when?: (payload: TPayload) => boolean
 }
 
 /** Options of a guarded call made on behalf of a sandboxed plugin or connector (callAs). */
@@ -36,27 +60,41 @@ export interface BrokerCallAsOptions {
   _chain?: string[]
 }
 
+/** The broker topology as shown by the capability panel: backend and local entries merged. */
+export interface BrokerSnapshot extends BrokerTopologySnapshot {
+  /** False until the first backend topology load settled (success or failure). */
+  loaded: boolean
+}
+
 const MAX_CALL_DEPTH = 4
 
 export class WorkbenchBrokerRuntime {
   private localCaps = new Map<string, LocalHandler>()
   private remoteCaps = new Map<string, RemoteCapabilityInfo>()
-  private topology: BrokerTopologySnapshot | null = null
-  private slotActions = new Map<string, ActionSlotContribution[]>()
-  private slotCards = new Map<string, CardSlotContribution[]>()
+  private remoteSlots = new Map<string, BrokerSlotTopology>()
+  private slotActions = new Map<string, SlotEntry[]>()
+  private slotCards = new Map<string, SlotEntry[]>()
   private listeners = new Set<() => void>()
   private isEnabledFn: (moduleId: string) => boolean
   private contextResolver: ((moduleId: string) => WorkbenchModuleContext) | null = null
   private wakeCapability: ((capId: string) => Promise<void>) | null = null
   private wakeSlot: ((slotId: string) => void) | null = null
+  private loaded = false
+  private inflight: Promise<BrokerTopologySnapshot | null> | null = null
+  private snapCache: BrokerSnapshot | null = null
 
-  constructor(isEnabledFn: (moduleId: string) => boolean) {
+  constructor(isEnabledFn: (moduleId: string) => boolean = () => true) {
     this.isEnabledFn = isEnabledFn
   }
 
   setEnabledCheck(fn: (moduleId: string) => boolean) {
     this.isEnabledFn = fn
     this.notify()
+  }
+
+  /** Alias of setEnabledCheck (flagship name). */
+  setModuleEnabledCheck(fn: (moduleId: string) => boolean) {
+    this.setEnabledCheck(fn)
   }
 
   setContextResolver(fn: (moduleId: string) => WorkbenchModuleContext) {
@@ -69,7 +107,14 @@ export class WorkbenchBrokerRuntime {
     this.wakeSlot = hooks.onSlot
   }
 
-  private touchSlot(slotId: string) {
+  /** The shell itself (and the broker) are always enabled callers and providers. */
+  isModuleEnabled(id: string): boolean {
+    if (!id || id === 'shell' || id === 'broker') return true
+    return this.isEnabledFn(id)
+  }
+
+  /** Wakes lazy plugins declaring `onSlot:<slotId>`. */
+  touchSlot(slotId: string) {
     try {
       this.wakeSlot?.(slotId)
     } catch {
@@ -77,27 +122,60 @@ export class WorkbenchBrokerRuntime {
     }
   }
 
-  /** Registers a local capability with display metadata (plugins / connectors). */
+  // ---------------------------------------------------------------- capabilities
+
+  /** Registers a local capability with display metadata; IDs are namespaced by the provider. */
+  provide(
+    providerId: string,
+    spec: { id: string; title?: string; description?: string; effect?: 'read' | 'write' },
+    handler: (input: any, meta: { callerId: string; signal: AbortSignal }) => Promise<any> | any,
+  ): CleanupFn {
+    if (!spec.id.startsWith(`${providerId}.`)) {
+      throw new Error(`ERR_CAPABILITY_NAMESPACE: 能力 ${spec.id} 必须以提供方前缀 ${providerId}. 开头`)
+    }
+    const remOwner = this.remoteCaps.get(spec.id)
+    if (remOwner && remOwner.provider_id && remOwner.provider_id !== providerId) {
+      throw new Error(`ERR_CAPABILITY_SHADOW: 能力 ${spec.id} 已由后端模块 ${remOwner.provider_id} 持有`)
+    }
+    const prev = this.localCaps.get(spec.id)
+    if (prev && prev.providerId !== providerId) {
+      throw new Error(`ERR_CAPABILITY_SHADOW: 能力 ${spec.id} 已由模块 ${prev.providerId} 持有`)
+    }
+    this.localCaps.set(spec.id, {
+      providerId,
+      title: spec.title || spec.id,
+      description: spec.description,
+      effect: spec.effect || 'read',
+      callCount: prev?.callCount || 0,
+      lastCalledAt: prev?.lastCalledAt,
+      lastCaller: prev?.lastCaller,
+      consumers: prev?.consumers || new Set(),
+      fn: handler,
+    })
+    this.notify()
+    return () => {
+      const cur = this.localCaps.get(spec.id)
+      if (cur && cur.providerId === providerId) {
+        this.localCaps.delete(spec.id)
+        this.notify()
+      }
+    }
+  }
+
+  /** Alias of provide (kernel v0.3 name). */
   provideAs(
     providerId: string,
     spec: { id: string; title?: string; description?: string; effect?: 'read' | 'write' },
     handler: (input: any, meta: { callerId: string; signal: AbortSignal }) => Promise<any> | any,
   ): CleanupFn {
-    const off = this.clientFor(providerId).provide(spec.id, handler as any)
-    const loc = this.localCaps.get(spec.id)
-    if (loc) {
-      loc.title = spec.title
-      loc.description = spec.description
-      loc.effect = spec.effect
-    }
-    return off
+    return this.provide(providerId, spec, handler)
   }
 
   isAvailable(capabilityId: string): boolean {
     const rem = this.remoteCaps.get(capabilityId)
-    if (rem) return Boolean(rem.available && this.isEnabledFn(rem.provider_id))
+    if (rem) return Boolean(rem.available && this.isModuleEnabled(rem.provider_id))
     const loc = this.localCaps.get(capabilityId)
-    return Boolean(loc && this.isEnabledFn(loc.providerId))
+    return Boolean(loc && this.isModuleEnabled(loc.providerId))
   }
 
   onAvailabilityChange(capabilityId: string, cb: (available: boolean) => void): CleanupFn {
@@ -116,7 +194,7 @@ export class WorkbenchBrokerRuntime {
    * for local capabilities called by another plugin, and backend calls routed through the
    * caller's host-guarded endpoint so the server-side grants apply.
    */
-  async callAs<Res = any, Req = unknown>(capabilityId: string, input?: Req, opts?: BrokerCallAsOptions): Promise<Res> {
+  async call<Res = any, Req = unknown>(capabilityId: string, input?: Req, opts?: BrokerCallAsOptions): Promise<Res> {
     const callerId = opts?.callerId || 'shell'
     const chain = opts?._chain || []
     if (chain.length >= MAX_CALL_DEPTH || chain.includes(capabilityId)) {
@@ -127,14 +205,15 @@ export class WorkbenchBrokerRuntime {
     }
     const remOwner = this.remoteCaps.get(capabilityId)
     const loc = this.localCaps.get(capabilityId)
+    // A local handler never shadows a backend capability owned by a different module.
     if (loc && (!remOwner || remOwner.provider_id === loc.providerId)) {
-      if (!this.isEnabledFn(loc.providerId) || (callerId !== 'shell' && !this.isEnabledFn(callerId))) {
+      if (!this.isModuleEnabled(loc.providerId) || !this.isModuleEnabled(callerId)) {
         throw new Error(`ERR_CAPABILITY_UNAVAILABLE: ${capabilityId}`)
       }
       if (opts?.pluginEndpointBase && callerId !== loc.providerId) {
         const grants = opts.callerGrants || []
         if (!grants.includes(`cap:${capabilityId}`) && !grants.includes('cap:*')) {
-          throw new Error(`ERR_CAPABILITY_DENIED: ${callerId} 未获得调用能力 ${capabilityId} 的授权`)
+          throw new Error(`ERR_CAPABILITY_DENIED: 插件 ${callerId} 未获得调用能力 ${capabilityId} 的授权`)
         }
       }
       const ctl = new AbortController()
@@ -152,152 +231,214 @@ export class WorkbenchBrokerRuntime {
         clearTimeout(timer)
       }
     }
+    // Sandboxed plugins & connectors go through their host-guarded endpoint so server-side grants apply.
     const endpoint = opts?.pluginEndpointBase ? `${opts.pluginEndpointBase}/capabilities/call` : '/api/broker/v1/call'
     const body = opts?.pluginEndpointBase
       ? { capability: capabilityId, input: input ?? {}, timeout_ms: opts?.timeoutMs }
       : { capability: capabilityId, caller_id: callerId, input: input ?? {}, timeout_ms: opts?.timeoutMs }
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: opts?.signal,
-    })
-    const data = await resp.json().catch(() => ({}))
-    if (!resp.ok) throw new Error(data.error || `Broker HTTP ${resp.status}`)
+    const res = await shellApi<{ ok: boolean; result: Res }>(endpoint, { method: 'POST', body: JSON.stringify(body), signal: opts?.signal })
     void this.refreshTopology()
-    return data.result as Res
+    return res.result
   }
+
+  /** Alias of call (kernel v0.3 name). */
+  callAs<Res = any, Req = unknown>(capabilityId: string, input?: Req, opts?: BrokerCallAsOptions): Promise<Res> {
+    return this.call<Res, Req>(capabilityId, input, opts)
+  }
+
+  // ---------------------------------------------------------------- slots (raw)
+
+  private addEntry(map: Map<string, SlotEntry[]>, entry: SlotEntry): CleanupFn {
+    const same = (x: SlotEntry) => x.contributorId === entry.contributorId && x.id === entry.id
+    map.set(entry.target, [...(map.get(entry.target) || []).filter((x) => !same(x)), entry])
+    this.notify()
+    return () => {
+      map.set(entry.target, (map.get(entry.target) || []).filter((x) => !same(x)))
+      this.notify()
+    }
+  }
+
+  private entriesOf<T>(map: Map<string, SlotEntry[]>, slotId: string, payload: unknown): T[] {
+    return (map.get(slotId) || []).filter((it) => {
+      if (!this.isModuleEnabled(it.contributorId)) return false
+      if (!it.when) return true
+      try {
+        return Boolean(it.when(payload))
+      } catch {
+        return false
+      }
+    }) as T[]
+  }
+
+  /** Adds an action to a slot; the entry's own shape is the slot host's (run, …). */
+  contributeAction<T extends SlotEntry>(entry: T): CleanupFn {
+    return this.addEntry(this.slotActions, entry)
+  }
+
+  /** Enabled actions of a slot whose `when` matches (as contributed: the caller knows their shape). */
+  getActions<T = any>(slotId: string, payload?: unknown): T[] {
+    return this.entriesOf<T>(this.slotActions, slotId, payload)
+  }
+
+  /** Adds a card to a slot; the entry's own shape is the slot host's (mount, …). */
+  contributeCard<T extends SlotEntry>(entry: T): CleanupFn {
+    return this.addEntry(this.slotCards, entry)
+  }
+
+  getCards<T = any>(slotId: string, payload?: unknown): T[] {
+    return this.entriesOf<T>(this.slotCards, slotId, payload)
+  }
+
+  // ---------------------------------------------------------------- topology
 
   syncRemoteCapabilities(list: RemoteCapabilityInfo[]) {
     this.remoteCaps.clear()
-    for (const item of list) {
-      this.remoteCaps.set(item.id, item)
-    }
+    for (const item of list) this.remoteCaps.set(item.id, item)
     this.notify()
   }
 
-  syncTopology(snapshot: BrokerTopologySnapshot) {
-    this.topology = snapshot
+  syncTopology(snapshot: Partial<BrokerTopologySnapshot>) {
     this.remoteCaps.clear()
-    for (const item of snapshot.capabilities || []) {
-      this.remoteCaps.set(item.id, item)
-    }
+    for (const item of snapshot.capabilities || []) this.remoteCaps.set(item.id, item)
+    this.remoteSlots.clear()
+    for (const s of snapshot.slots || []) this.remoteSlots.set(s.id, s)
+    this.loaded = true
     this.notify()
   }
 
+  /** Re-reads the backend topology (concurrent calls share one request). */
+  refreshTopology(): Promise<BrokerTopologySnapshot | null> {
+    if (this.inflight) return this.inflight
+    this.inflight = shellApi<Partial<BrokerTopologySnapshot>>('/api/broker/v1/topology')
+      .then((res) => {
+        this.syncTopology(res)
+        return this.getTopology()
+      })
+      .catch(() => {
+        if (!this.loaded) {
+          this.loaded = true
+          this.notify()
+        }
+        return this.getTopology()
+      })
+      .finally(() => {
+        this.inflight = null
+      })
+    return this.inflight
+  }
+
+  /** The merged topology, or null before anything is known (kernel v0.3 contract). */
   getTopology(): BrokerTopologySnapshot | null {
-    if (!this.topology && this.localCaps.size === 0) return null
-    const mergedCaps: BrokerCapabilityStatus[] = (this.topology?.capabilities || []).map((c) => {
-      const loc = this.localCaps.get(c.id)
-      if (!loc || loc.providerId !== c.provider_id) return c
-      return {
-        ...c,
-        call_count: (c.call_count || 0) + loc.callCount,
-        last_called_at: loc.lastCalledAt || c.last_called_at,
-        last_caller: loc.lastCaller || c.last_caller,
-        consumers: Array.from(new Set([...(c.consumers || []), ...loc.consumers])).sort(),
+    if (!this.loaded && this.localCaps.size === 0) return null
+    return this.getSnapshot()
+  }
+
+  /** The merged topology (stable between changes: usable with useSyncExternalStore). */
+  getSnapshot = (): BrokerSnapshot => {
+    if (this.snapCache) return this.snapCache
+
+    const capMap = new Map<string, BrokerCapabilityStatus & { source?: 'backend' | 'frontend' }>()
+    for (const [id, c] of this.remoteCaps) capMap.set(id, { ...c, source: 'backend' })
+    for (const [id, loc] of this.localCaps) {
+      const existing = capMap.get(id)
+      if (existing && existing.provider_id && existing.provider_id !== loc.providerId) continue
+      capMap.set(id, {
+        id,
+        title: loc.title || existing?.title || id,
+        description: loc.description || existing?.description,
+        effect: loc.effect,
+        visibility: existing?.visibility || 'public',
+        provider_id: loc.providerId,
+        available: this.isModuleEnabled(loc.providerId),
+        call_count: (existing?.call_count || 0) + loc.callCount,
+        last_called_at: loc.lastCalledAt || existing?.last_called_at,
+        last_caller: loc.lastCaller || existing?.last_caller,
+        consumers: Array.from(new Set([...(existing?.consumers || []), ...loc.consumers])).sort(),
+        source: existing ? 'backend' : 'frontend',
+      })
+    }
+    const capabilities = [...capMap.values()].sort((a, b) => a.id.localeCompare(b.id))
+
+    const slotMap = new Map<string, BrokerSlotTopology>()
+    for (const [id, s] of this.remoteSlots) slotMap.set(id, { ...s, contributions: [...(s.contributions || [])] })
+    const mergeLocal = (entries: Map<string, SlotEntry[]>, kind: 'action' | 'card') => {
+      for (const [target, list] of entries) {
+        const slot = slotMap.get(target) || {
+          id: target,
+          title: target,
+          kind,
+          owner_id: target.split('.')[0] || 'shell',
+          owner_available: true,
+          contributions: [],
+        }
+        const keys = new Set(slot.contributions.map((c) => `${c.contributor_id}:${c.contribution.id}`))
+        for (const e of list) {
+          if (!this.isModuleEnabled(e.contributorId)) continue
+          const key = `${e.contributorId}:${e.id}`
+          if (keys.has(key)) continue
+          keys.add(key)
+          slot.contributions.push({
+            contributor_id: e.contributorId,
+            contribution:
+              kind === 'action'
+                ? { target, id: e.id, label: e.label || e.id, icon: e.icon, kind }
+                : { target, id: e.id, label: e.title || e.label || e.id, kind },
+          })
+        }
+        slotMap.set(target, slot)
       }
-    })
-    const seen = new Set(mergedCaps.map((c) => c.id))
-    let localExtraCalls = 0
-    this.localCaps.forEach((loc, id) => {
-      localExtraCalls += loc.callCount
-      if (!seen.has(id)) {
-        mergedCaps.push({
-          id,
-          title: loc.title || id,
-          description: loc.description,
-          effect: loc.effect || 'read',
-          visibility: 'public',
-          provider_id: loc.providerId,
-          available: this.isEnabledFn(loc.providerId),
-          call_count: loc.callCount,
-          last_called_at: loc.lastCalledAt,
-          last_caller: loc.lastCaller,
-          consumers: Array.from(loc.consumers).sort(),
-        })
-      }
-    })
-    const availCount = mergedCaps.filter((c) => c.available && this.isEnabledFn(c.provider_id)).length
-    return {
-      capabilities: mergedCaps,
-      slots: this.topology?.slots || [],
+    }
+    mergeLocal(this.slotActions, 'action')
+    mergeLocal(this.slotCards, 'card')
+    const slots = [...slotMap.values()].sort((a, b) => a.id.localeCompare(b.id))
+
+    let totalCalls = 0
+    let availCaps = 0
+    for (const c of capabilities) {
+      totalCalls += c.call_count || 0
+      if (c.available) availCaps++
+    }
+    this.snapCache = {
+      loaded: this.loaded,
+      capabilities,
+      slots,
       stats: {
-        total_capabilities: mergedCaps.length,
-        available_capabilities: availCount,
-        total_slots: (this.topology?.slots || []).length,
-        total_calls: (this.topology?.stats?.total_calls || 0) + localExtraCalls,
+        total_capabilities: capabilities.length,
+        available_capabilities: availCaps,
+        total_slots: slots.length,
+        total_calls: totalCalls,
       },
     }
+    return this.snapCache
   }
 
-  async refreshTopology(): Promise<BrokerTopologySnapshot | null> {
-    try {
-      const resp = await fetch('/api/broker/v1/topology')
-      if (!resp.ok) return this.getTopology()
-      const snap = (await resp.json()) as BrokerTopologySnapshot
-      this.syncTopology(snap)
-      return this.getTopology()
-    } catch {
-      return this.getTopology()
-    }
-  }
-
-  subscribe(cb: () => void): CleanupFn {
+  subscribe = (cb: () => void): CleanupFn => {
     this.listeners.add(cb)
-    return () => this.listeners.delete(cb)
+    return () => {
+      this.listeners.delete(cb)
+    }
   }
 
   private notify() {
+    this.snapCache = null
     this.listeners.forEach((fn) => {
       try {
         fn()
-      } catch {
-        // isolate subscriber errors
+      } catch (e) {
+        console.error('[broker] listener error', e)
       }
     })
   }
 
+  // ---------------------------------------------------------------- per-module SDK clients
+
   private checkAvailableFor(callerId: string, capabilityId: string): boolean {
-    if (!this.isEnabledFn(callerId)) return false
-    const rem = this.remoteCaps.get(capabilityId)
-    if (rem) return Boolean(rem.available && this.isEnabledFn(rem.provider_id))
-    const loc = this.localCaps.get(capabilityId)
-    if (loc && this.isEnabledFn(loc.providerId)) return true
-    return false
+    return this.isModuleEnabled(callerId) && this.isAvailable(capabilityId)
   }
 
   clientFor(callerId: string): CapabilityBrokerClient {
     return {
-      provide: (capabilityId, handler) => {
-        if (!capabilityId.startsWith(`${callerId}.`)) {
-          throw new Error(`ERR_CAPABILITY_NAMESPACE: capability ${capabilityId} must start with ${callerId}.`)
-        }
-        const remOwner = this.remoteCaps.get(capabilityId)
-        if (remOwner && remOwner.provider_id && remOwner.provider_id !== callerId) {
-          throw new Error(`ERR_CAPABILITY_SHADOW: ${capabilityId} is already owned by ${remOwner.provider_id}`)
-        }
-        const prev = this.localCaps.get(capabilityId)
-        if (prev && prev.providerId !== callerId) {
-          throw new Error(`ERR_CAPABILITY_SHADOW: ${capabilityId} is already owned by ${prev.providerId}`)
-        }
-        this.localCaps.set(capabilityId, {
-          providerId: callerId,
-          callCount: prev?.callCount || 0,
-          lastCalledAt: prev?.lastCalledAt,
-          lastCaller: prev?.lastCaller,
-          consumers: prev?.consumers || new Set(),
-          fn: handler,
-        })
-        this.notify()
-        return () => {
-          const cur = this.localCaps.get(capabilityId)
-          if (cur && cur.providerId === callerId) {
-            this.localCaps.delete(capabilityId)
-            this.notify()
-          }
-        }
-      },
+      provide: (capabilityId, handler) => this.provide(callerId, { id: capabilityId }, (input, meta) => handler(input, { callerId: meta.callerId })),
       isAvailable: (capabilityId) => this.checkAvailableFor(callerId, capabilityId),
       onAvailabilityChange: (capabilityId, cb) => {
         let last = this.checkAvailableFor(callerId, capabilityId)
@@ -311,129 +452,41 @@ export class WorkbenchBrokerRuntime {
         })
       },
       call: async (capabilityId, input, opts) => {
-        if (!this.isEnabledFn(callerId)) {
-          throw new Error(`ERR_CAPABILITY_UNAVAILABLE: caller ${callerId} is disabled`)
-        }
-        const remOwner = this.remoteCaps.get(capabilityId)
-        const loc = this.localCaps.get(capabilityId)
-        if (loc && (!remOwner || remOwner.provider_id === loc.providerId)) {
-          if (!this.isEnabledFn(loc.providerId)) {
-            throw new Error(`ERR_CAPABILITY_UNAVAILABLE: provider ${loc.providerId} is disabled`)
-          }
-          const res = await loc.fn(input, { callerId })
-          loc.callCount++
-          loc.lastCalledAt = new Date().toISOString()
-          loc.lastCaller = callerId
-          if (callerId && callerId !== loc.providerId) {
-            loc.consumers.add(callerId)
-          }
-          this.notify()
-          return res
-        }
-
-        const resp = await fetch('/api/broker/v1/call', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            capability: capabilityId,
-            caller_id: callerId,
-            input: input ?? {},
-            timeout_ms: opts?.timeoutMs ?? 10000,
-          }),
-        })
-        const data = await resp.json().catch(() => ({}))
-        if (!resp.ok) {
-          throw new Error(data.error || `Broker HTTP ${resp.status}`)
-        }
-        void this.refreshTopology()
-        return data.result
+        if (!this.isModuleEnabled(callerId)) throw new Error(`ERR_CAPABILITY_UNAVAILABLE: caller ${callerId} is disabled`)
+        return this.call(capabilityId, input, { callerId, timeoutMs: opts?.timeoutMs ?? 10_000 })
       },
       getTopology: () => this.getTopology(),
       refreshTopology: () => this.refreshTopology(),
     }
   }
 
+  /** Slot client of a module: contributions run / mount with the contributing module's context. */
   slotsFor(contributorId: string): SlotRegistryClient {
+    const bind = (ownerId: string, fallback: WorkbenchModuleContext) => (this.contextResolver ? this.contextResolver(ownerId) : fallback)
     return {
       contributeAction: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
-        const entry: ActionSlotContribution = {
+        return this.contributeAction<ActionSlotContribution>({
           ...contribution,
           contributorId: ownerId,
-          run: (payload, fallbackCtx) => {
-            const boundCtx = this.contextResolver ? this.contextResolver(ownerId) : fallbackCtx
-            return contribution.run(payload, boundCtx)
-          },
-        }
-        const prev = this.slotActions.get(entry.target) || []
-        this.slotActions.set(
-          entry.target,
-          [...prev.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)), entry],
-        )
-        this.notify()
-        return () => {
-          const list = this.slotActions.get(entry.target) || []
-          this.slotActions.set(
-            entry.target,
-            list.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)),
-          )
-          this.notify()
-        }
+          run: (payload, fallbackCtx) => contribution.run(payload, bind(ownerId, fallbackCtx)),
+        })
       },
       getActions: (targetSlot, payload) => {
         this.touchSlot(targetSlot)
-        const list = this.slotActions.get(targetSlot) || []
-        return list.filter((item) => {
-          if (!this.isEnabledFn(item.contributorId)) return false
-          if (item.when) {
-            try {
-              return Boolean(item.when(payload))
-            } catch {
-              return false
-            }
-          }
-          return true
-        })
+        return this.getActions<ActionSlotContribution>(targetSlot, payload)
       },
       contributeCard: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
-        const entry: CardSlotContribution = {
+        return this.contributeCard<CardSlotContribution>({
           ...contribution,
           contributorId: ownerId,
-          mount: (shadowRoot, container, payload, fallbackCtx) => {
-            const boundCtx = this.contextResolver ? this.contextResolver(ownerId) : fallbackCtx
-            return contribution.mount(shadowRoot, container, payload, boundCtx)
-          },
-        }
-        const prev = this.slotCards.get(entry.target) || []
-        this.slotCards.set(
-          entry.target,
-          [...prev.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)), entry],
-        )
-        this.notify()
-        return () => {
-          const list = this.slotCards.get(entry.target) || []
-          this.slotCards.set(
-            entry.target,
-            list.filter((x) => !(x.id === entry.id && x.contributorId === entry.contributorId)),
-          )
-          this.notify()
-        }
+          mount: (shadowRoot, container, payload, fallbackCtx) => contribution.mount(shadowRoot, container, payload, bind(ownerId, fallbackCtx)),
+        })
       },
       getCards: (targetSlot, payload) => {
         this.touchSlot(targetSlot)
-        const list = this.slotCards.get(targetSlot) || []
-        return list.filter((item) => {
-          if (!this.isEnabledFn(item.contributorId)) return false
-          if (item.when) {
-            try {
-              return Boolean(item.when(payload))
-            } catch {
-              return false
-            }
-          }
-          return true
-        })
+        return this.getCards<CardSlotContribution>(targetSlot, payload)
       },
       subscribe: (cb) => this.subscribe(cb),
     }

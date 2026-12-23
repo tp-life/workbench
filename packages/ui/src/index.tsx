@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Loader2, MoreHorizontal, Search, X, type LucideIcon } from 'lucide-react'
 import type { Tone as SdkTone } from '@workbench/sdk'
 import { usePresence } from './motion'
+import { useEscape, useFormGuard } from './guard'
+import { useFocusTrap } from './modal'
 
 export {
   ENTER_X,
@@ -67,23 +69,11 @@ const CARD_HEAD: Record<'ok' | 'warn' | 'error' | 'info' | 'neutral', string> = 
   neutral: 'border-hairline-soft',
 }
 
-// ---------------- Escape Hook ----------------
+// ---------------- Escape stack, form guard, focus trap, helpers ----------------
 
-export function useEscape(active: boolean, onEscape: () => void) {
-  const ref = useRef(onEscape)
-  ref.current = onEscape
-  useEffect(() => {
-    if (!active) return
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation()
-        ref.current()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [active])
-}
+export { useEscape, useFormGuard, UIConfirmProvider, type DiscardConfirm, type DiscardConfirmOptions } from './guard'
+export { useFocusTrap, ModalShell, type ModalShellProps } from './modal'
+export * from './utils'
 
 // ---------------- Page & Card Kit ----------------
 
@@ -734,6 +724,7 @@ export function Field({
   )
 }
 
+/** Form dialog in the page-kit style: Esc / backdrop ask before discarding edits made inside, focus stays trapped. */
 export function Dialog({
   open = true,
   title,
@@ -748,26 +739,34 @@ export function Dialog({
 }: {
   open?: boolean
   title: string
+  /** Same as `description` (kept for v0.3 callers). */
   subtitle?: string
   description?: ReactNode
   onClose: () => void
   footer?: ReactNode
+  /** Fixed max width in px (overrides `wide`). */
   maxWidth?: number
+  /** true: medium width; 'xl': extra wide (multi-column pickers). */
   wide?: boolean | 'xl'
+  /** On phone viewports (< 640px), expand into a full-screen editor sheet for comfortable form editing. */
   mobileFullscreen?: boolean
   children: ReactNode
 }) {
   const { mounted, state } = usePresence(open, 140)
-  useEscape(open, onClose)
+  const form = useFormGuard(open, onClose)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
+  useFocusTrap(overlayRef, open)
   if (!mounted) return null
   const desc = description ?? subtitle
   const widthCls = maxWidth ? '' : wide === 'xl' ? 'max-w-4xl' : wide ? 'max-w-2xl' : 'max-w-lg'
   const smWidthCls = maxWidth ? '' : wide === 'xl' ? 'sm:max-w-4xl' : wide ? 'sm:max-w-2xl' : 'sm:max-w-lg'
   return createPortal(
     <div
+      ref={overlayRef}
       data-state={state}
       className={`ui-overlay fixed inset-0 z-50 flex items-center justify-center ${mobileFullscreen ? 'p-0 sm:p-4' : 'p-2.5 sm:p-4'}`}
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      onMouseDown={(e) => e.target === e.currentTarget && form.requestClose()}
+      {...form.formProps}
     >
       <div
         role="dialog"
@@ -782,9 +781,7 @@ export function Dialog({
       >
         <div
           className={`flex items-start justify-between gap-3 px-4 pb-2 sm:gap-4 sm:px-6 sm:pt-5 ${
-            mobileFullscreen
-              ? 'border-b border-hairline-soft pb-3 pt-[calc(0.875rem+env(safe-area-inset-top))] sm:border-b-0 sm:pb-2'
-              : 'pt-4'
+            mobileFullscreen ? 'border-b border-hairline-soft pb-3 pt-[calc(0.875rem+env(safe-area-inset-top))] sm:border-b-0 sm:pb-2' : 'pt-4'
           }`}
         >
           <div className="min-w-0">
@@ -813,6 +810,7 @@ const DRAWER_WIDTH = {
   xl: 'max-w-4xl',
 } as const
 
+/** Right-side slide-over drawer: ui-overlay-drawer motion, Esc stack, form guard and focus trap. */
 export function Drawer({
   open = true,
   title,
@@ -827,7 +825,9 @@ export function Drawer({
 }: {
   open?: boolean
   title: ReactNode
+  /** Secondary text under the title. */
   subtitle?: ReactNode
+  /** A row above the title (status pills, breadcrumbs). */
   description?: ReactNode
   headerExtra?: ReactNode
   onClose: () => void
@@ -837,15 +837,19 @@ export function Drawer({
   flush?: boolean
 }) {
   const { mounted, state } = usePresence(open, 180)
+  // Same rule as Dialog: Esc / backdrop ask before discarding edits made inside; × closes at once.
+  const form = useFormGuard(open, onClose)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
   const titleId = useId()
-  useEscape(open, onClose)
+  useFocusTrap(overlayRef, open, 'container')
   if (!mounted) return null
-  const desc = description ?? subtitle
   return createPortal(
     <div
+      ref={overlayRef}
       data-state={state}
       className="ui-overlay ui-overlay-drawer fixed inset-0 z-50 flex justify-end"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      onMouseDown={(e) => e.target === e.currentTarget && form.requestClose()}
+      {...form.formProps}
     >
       <div
         role="dialog"
@@ -855,10 +859,11 @@ export function Drawer({
       >
         <div className="flex items-start justify-between gap-3 border-b border-hairline px-4 py-3.5 pt-[calc(0.875rem+env(safe-area-inset-top))] sm:px-5 sm:py-4">
           <div className="min-w-0 flex-1">
+            {description && <div className="mb-1.5 flex flex-wrap items-center gap-1.5">{description}</div>}
             <h2 id={titleId} className="text-[15px] font-semibold leading-snug text-ink">
               {title}
             </h2>
-            {desc && <div className="mt-1 text-[12.5px] text-muted">{desc}</div>}
+            {subtitle && <div className="mt-1 text-[12.5px] text-muted">{subtitle}</div>}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {headerExtra}
@@ -867,9 +872,7 @@ export function Drawer({
             </button>
           </div>
         </div>
-        <div className={flush ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-[13px] sm:p-5'}>
-          {children}
-        </div>
+        <div className={flush ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-[13px] sm:p-5'}>{children}</div>
         {footer && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline-soft bg-surface px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:px-5 sm:pb-3">
             {footer}
@@ -956,3 +959,5 @@ export function FullscreenComposer({
     document.body,
   )
 }
+export { PaneSaveBar, Widget } from './widgets'
+export { EnvVarsEditor, formatEnvText, parseEnvText, type EnvVar } from './envVars'

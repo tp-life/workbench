@@ -270,7 +270,10 @@ if (fs.existsSync(path.join(repoRoot, 'examples/schedule-workbench/web/src/main.
 }
 
 async function compileStylesForTarget(scanDirs, outCssPath) {
-  const rawStyles = fs.readFileSync(path.join(repoRoot, 'packages/ui/src/styles.css'), 'utf8')
+  // styles.css is Tailwind + tokens.css; inline the tokens here (relative imports would resolve against Tailwind's dir).
+  const rawStyles = fs
+    .readFileSync(path.join(repoRoot, 'packages/ui/src/styles.css'), 'utf8')
+    .replace('@import "./tokens.css";', () => fs.readFileSync(path.join(repoRoot, 'packages/ui/src/tokens.css'), 'utf8'))
   if (!twInfo) {
     fs.writeFileSync(outCssPath, rawStyles.replace('@import "tailwindcss";', ''), 'utf8')
     return

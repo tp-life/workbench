@@ -307,17 +307,90 @@ export interface BlobStoreClient {
   url(sha256: string): string
 }
 
+// ---------------- Shell services (contract v2) ----------------
+//
+// Contract v2 (kernel v0.4): the shell services every module context carries. React code in a
+// workbench shell may use the matching @workbench/shell hooks instead (useFeatures, useRegisterShellSearch,
+// useSettingsChanged, readHash …); ctx is the way for plugins, providers and code outside the React tree.
+
+/** Feature switches of this device (GET /api/features), plus the server-mode exec capability gate. */
+export interface FeatureClient {
+  /** Whether a module or feature is enabled on this device; unknown IDs count as enabled. */
+  enabled(id: string): boolean
+  /** Whether the host allows a capability such as 'exec' (server mode turns some off). */
+  allows(capability: string): boolean
+  subscribe(cb: () => void): CleanupFn
+}
+
+/** One ⌘K search hit. `run` defaults to navigating to `link`. */
+export interface SearchHit {
+  id: string
+  /** Group heading in the palette, e.g. "笔记". */
+  category: string
+  title: string
+  sub?: string
+  keywords?: string[]
+  badge?: string
+  icon?: ComponentType<{ className?: string }>
+  link?: RouteTarget
+  run?: () => void
+}
+
+/** Async ⌘K search source, queried once the input has at least 2 characters. */
+export type SearchProvider = (query: string, signal: AbortSignal) => Promise<SearchHit[]>
+
+export interface SearchRegistryClient {
+  register(provider: SearchProvider): CleanupFn
+}
+
+/** Cross-module "settings changed" bus (a module saved settings another module reads). */
+export interface SettingsBusClient {
+  onChanged(cb: (scope: string) => void): CleanupFn
+  emitChanged(scope: string): void
+}
+
+export interface RouteClient {
+  /** The current route of the shell (module, tab and ref from the address). */
+  current(): RouteTarget
+  subscribe(cb: (route: RouteTarget) => void): CleanupFn
+}
+
+/** Shell UI actions added in contract v2 on top of HostUIApi. */
+export interface ShellUIExtras {
+  /** Opens the settings center on a tab: a shell tab ID, `module:<id>` or `ext:<id>`. */
+  openSettings(tab?: string, focus?: string): void
+  /** Opens the ⌘K palette. */
+  openPalette(): void
+}
+
+/** The services a v2 shell hands to every module (see WorkbenchModuleContext). */
+export interface ShellServices {
+  ui: HostUIApi & ShellUIExtras
+  features: FeatureClient
+  search: SearchRegistryClient
+  settings: SettingsBusClient
+  route: RouteClient
+}
+
 export interface WorkbenchModuleContext {
   readonly moduleId: string
   readonly brand: BrandPayload
   readonly theme: 'light' | 'dark'
-  readonly ui: HostUIApi
+  readonly ui: HostUIApi & ShellUIExtras
   readonly media: MediaServiceApi
   readonly events: LiveEventClient
   readonly capabilities: CapabilityBrokerClient
   readonly slots: SlotRegistryClient
   readonly commands: CommandRegistryClient
   readonly blobs: BlobStoreClient
+  /** Contract v2: feature switches and capability gates. */
+  readonly features: FeatureClient
+  /** Contract v2: ⌘K search sources. */
+  readonly search: SearchRegistryClient
+  /** Contract v2: cross-module settings bus. */
+  readonly settings: SettingsBusClient
+  /** Contract v2: the current route. */
+  readonly route: RouteClient
   navigate(target: RouteTarget): void
   collection<T = Record<string, any>>(name: string): CollectionClient<T>
   apiFetch<T = any>(path: string, init?: RequestInit): Promise<T>
@@ -348,6 +421,9 @@ export interface WorkbenchPageProps {
   onClearRef?: () => void
 }
 
+/** A module's rail / palette metadata: what a host needs to list it without loading its code. */
+export type WorkbenchModuleMeta = Pick<WorkbenchModuleUI, 'id' | 'title' | 'subtitle' | 'icon' | 'iconComponent' | 'group' | 'isNew' | 'mergedInto' | 'color'>
+
 export interface WorkbenchModuleUI {
   id: string
   title: string
@@ -368,7 +444,48 @@ export interface WorkbenchModuleUI {
   /** Optional code-split page loader; mounted lazily on first visit and kept alive across route switches. */
   lazyPage?: () => Promise<{ default: ComponentType<WorkbenchPageProps> }>
   SettingsPane?: ComponentType<{ ctx: WorkbenchModuleContext }>
+  /** @deprecated Contract v1; use `homeBlocks`, which carries the layout defaults. */
   HomeWidgets?: Record<string, ComponentType<{ ctx: WorkbenchModuleContext; span: number }>>
+  // ---- Contract v2 (kernel v0.4): metadata the flagship kept in its own module tables ----
+  /** Another module that hosts this one (its page opens inside that module, e.g. deploy → projects). */
+  mergedInto?: string
+  /** Shows a "new" marker in the sidebar. */
+  isNew?: boolean
+  /** Accent color of the module tile (CSS color), used by connector-style modules. */
+  color?: string
+  /** Home blocks this module contributes; block IDs must match the backend's home layout IDs. */
+  homeBlocks?: HomeBlockSpec[]
+  /** ⌘K search sources registered while the module is enabled (it need not be visited first). */
+  searchProviders?: SearchProvider[]
+}
+
+/** Column span of a home block on the 12-column home grid. */
+export type HomeBlockSpan = 3 | 4 | 6 | 8 | 12
+
+export interface HomeBlockProps {
+  ctx: WorkbenchModuleContext
+  span: HomeBlockSpan
+  /** True while the home page is visible. */
+  active: boolean
+  /** True while the home layout is being edited. */
+  editing: boolean
+}
+
+/** A home block declared by a module (WorkbenchModuleUI.homeBlocks) or by a distribution. */
+export interface HomeBlockSpec {
+  /** Layout ID; must equal the ID the backend registers in its default home order. */
+  id: string
+  title: string
+  icon?: ComponentType<{ className?: string }>
+  defaultSpan?: HomeBlockSpan
+  /** Starts in the side column. */
+  side?: boolean
+  /** Feature ID gating the block; defaults to the owning module. */
+  feature?: string
+  /** Sort priority when the backend sends no order (lower first). */
+  priority?: number
+  Component?: ComponentType<HomeBlockProps>
+  lazyComponent?: () => Promise<{ default: ComponentType<HomeBlockProps> }>
 }
 
 // ---------------- Sandbox Iframe postMessage Bridge SDK ----------------
@@ -517,4 +634,23 @@ export function connectEmbedBridge(targetOrigin = '*'): Promise<EmbedBridgeConne
       window.parent.postMessage({ ns: 'dashbord-embed-v1', type: 'hello', sdkVersion: '1.0.0' }, targetOrigin)
     }
   })
+}
+
+// ---------------- HTTP errors (contract v2) ----------------
+
+/** Error thrown by the shell's API client for a non-2xx response (or a timeout). */
+export class ApiError extends Error {
+  status: number
+  /** Machine-readable reason sent by some endpoints. */
+  code?: string
+  /** True when the request was aborted by its timeout. */
+  timeout?: boolean
+  data?: any
+  constructor(message: string, status = 0, data?: any) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.data = data
+    this.code = data && typeof data === 'object' ? data.code : undefined
+  }
 }

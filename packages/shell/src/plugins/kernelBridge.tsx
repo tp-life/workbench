@@ -3,11 +3,11 @@ import { Loader2, Plus } from 'lucide-react'
 import type { HostUIApi, MediaServiceApi, RouteTarget, WorkbenchLiveEvent } from '@workbench/sdk'
 import type { WorkbenchBrokerRuntime } from '../broker'
 import { kernelBrokerPort } from './brokerPort'
+import { hostConfirm, hostOpenPluginDrawer, hostToast, type HostToastOptions } from '../services/hostUI'
 import { configurePluginHost, type CommandItem, type ShellApi } from './host'
 import { pluginIcon } from './icons'
-import { currentTheme } from './runtime'
 import { PluginWidget } from './PluginWidget'
-import { extKey, getPluginContext, pagePlugins, usePlugins } from './store'
+import { extKey, pagePlugins, usePlugins } from './store'
 
 /*
  * Runs the plugin / connector runtime inside the kernel shell: configures the host seam from the
@@ -59,43 +59,11 @@ export function useKernelPluginHost(o: KernelPluginHostOptions) {
     configurePluginHost({
       keyPrefix: o.keyPrefix,
       broker: kernelBrokerPort(o.broker),
-      confirm: (opts) => ref.current.ui.confirm({ ...opts, extraCheck: opts.extraCheck }),
-      toast: (input) => {
-        const t = typeof input === 'string' ? { message: input } : input
-        ref.current.ui.toast({
-          message: t.message,
-          tone: 'tone' in t ? t.tone : undefined,
-          link: 'link' in t && t.link?.module ? { module: t.link.module, tab: t.link.tab, ref: t.link.ref } : undefined,
-          actionLabel: 'actionLabel' in t ? t.actionLabel : undefined,
-          durationMs: 'duration' in t ? t.duration : undefined,
-        })
-      },
-      openPluginDrawer: (plugin, opts) => {
-        let host: HTMLDivElement | null = null
-        let cleanup: void | (() => void)
-        const close = ref.current.ui.openDrawer({
-          title: opts.title,
-          subtitle: opts.subtitle || plugin.name,
-          width: opts.width,
-          render: ({ close }) => (
-            <div
-              ref={(el) => {
-                if (el && el !== host) {
-                  host = el
-                  // The drawer content is the plugin's: mounted into a plain container it owns.
-                  const ctx = getPluginContext(plugin.id)
-                  if (ctx) cleanup = opts.mount({ container: el, ctx, theme: currentTheme(), data: { close } })
-                } else if (!el && host) {
-                  if (typeof cleanup === 'function') cleanup()
-                  host = null
-                  opts.onClose?.()
-                }
-              }}
-            />
-          ),
-        })
-        return close
-      },
+      // The shell's host UI (toasts, confirm dialog, drawer) also serves plugins; toast links go
+      // through HostUIProvider's onNavigate.
+      confirm: hostConfirm,
+      toast: (input) => hostToast(input as string | HostToastOptions),
+      openPluginDrawer: hostOpenPluginDrawer,
       openLink: (l) => {
         if (!l?.module) return
         ref.current.navigate({ module: l.module, tab: l.tab, ref: l.ref })
