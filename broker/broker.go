@@ -68,6 +68,7 @@ type registeredCap struct {
 	spec         module.CapabilitySpec
 	handler      HandlerFunc
 	localHandler LocalHandlerFunc
+	typed        bool // registered through a Capability descriptor: its local handler takes the request type
 	callCount    int64
 	lastCalledAt time.Time
 	lastCaller   string
@@ -93,6 +94,8 @@ type Broker struct {
 	pendingConsumers map[string]map[string]bool
 	slots            map[string]RegisteredSlot
 	slotItems        map[string][]RegisteredSlotItem
+	extPoints        map[string]extensionPoint
+	extContribs      map[string][]extensionContribution
 	moduleEnabled    func(id string) bool
 	allowPrivExec    func() bool
 	hostCapCheck     func(hostCap string) error
@@ -119,6 +122,8 @@ func New(
 		pendingConsumers: make(map[string]map[string]bool),
 		slots:            make(map[string]RegisteredSlot),
 		slotItems:        make(map[string][]RegisteredSlotItem),
+		extPoints:        make(map[string]extensionPoint),
+		extContribs:      make(map[string][]extensionContribution),
 		moduleEnabled:    moduleEnabled,
 		allowPrivExec:    allowPrivExec,
 		hostCapCheck:     hcc,
@@ -160,6 +165,10 @@ func (b *Broker) ProvideWithLocal(
 	handler HandlerFunc,
 	localHandler LocalHandlerFunc,
 ) error {
+	return b.provide(providerID, spec, handler, localHandler, false)
+}
+
+func (b *Broker) provide(providerID string, spec module.CapabilitySpec, handler HandlerFunc, localHandler LocalHandlerFunc, typed bool) error {
 	if !ValidCapabilityID(spec.ID) {
 		return fmt.Errorf("broker: invalid capability id %q (want <module>.<action>.v<N>)", spec.ID)
 	}
@@ -188,6 +197,7 @@ func (b *Broker) ProvideWithLocal(
 		spec:         spec,
 		handler:      handler,
 		localHandler: localHandler,
+		typed:        typed,
 		consumers:    consumers,
 	}
 	return nil
@@ -360,9 +370,21 @@ func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, i
 		return nil, fmt.Errorf("%w: %s has no JSON handler", ErrCapabilityUnavailable, capabilityID)
 	}
 
-	if _, hasDeadline := nextCtx.Deadline(); !hasDeadline {
+	val, err := runIsolated(nextCtx, capabilityID, func(ctx context.Context) (any, error) {
+		return entry.handler(ctx, caller, input)
+	})
+	if err == nil {
+		b.recordTelemetry(entry, caller.ID)
+	}
+	return val, err
+}
+
+// runIsolated runs fn on its own goroutine with panic isolation, under DefaultTimeout unless ctx
+// already carries a deadline.
+func runIsolated(ctx context.Context, id string, fn func(ctx context.Context) (any, error)) (any, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		nextCtx, cancel = context.WithTimeout(nextCtx, DefaultTimeout)
+		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
 		defer cancel()
 	}
 
@@ -374,21 +396,18 @@ func (b *Broker) Call(ctx context.Context, caller Caller, capabilityID string, i
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				ch <- callRes{err: fmt.Errorf("capability %s panic: %v", capabilityID, r)}
+				ch <- callRes{err: fmt.Errorf("capability %s panic: %v", id, r)}
 			}
 		}()
-		val, err := entry.handler(nextCtx, caller, input)
+		val, err := fn(ctx)
 		ch <- callRes{val: val, err: err}
 	}()
 
 	select {
 	case out := <-ch:
-		if out.err == nil {
-			b.recordTelemetry(entry, caller.ID)
-		}
 		return out.val, out.err
-	case <-nextCtx.Done():
-		return nil, fmt.Errorf("%w: %s", ErrCapabilityTimeout, capabilityID)
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %s", ErrCapabilityTimeout, id)
 	}
 }
 
@@ -530,13 +549,16 @@ func (b *Broker) Mount(r chi.Router) {
 				availCount++
 			}
 		}
+		exts := b.ListExtensionPoints()
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"capabilities": caps,
 			"slots":        slots,
+			"extensions":   exts,
 			"stats": map[string]any{
 				"total_capabilities":     len(caps),
 				"available_capabilities": availCount,
 				"total_slots":            len(slots),
+				"total_extension_points": len(exts),
 				"total_calls":            totalCalls,
 			},
 		})

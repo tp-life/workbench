@@ -38,7 +38,7 @@ func CollectHomeCatalog(systemBlocks []module.HomeBlockSpec, contributors ...any
 		fallbackFeature := ""
 		rv := reflect.ValueOf(c)
 		if m, ok := c.(module.Module); ok && !(rv.Kind() == reflect.Ptr && rv.IsNil()) {
-			fallbackFeature = m.ID()
+			fallbackFeature = module.FeatureOf(m)
 		}
 		for _, sp := range hc.HomeBlocks() {
 			if sp.ID == "" {

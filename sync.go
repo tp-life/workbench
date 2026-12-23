@@ -36,6 +36,18 @@ func (a *App) newSyncEngine() *syncer.Engine {
 		}
 		meta[m.ID] = m
 	}
+	for _, sm := range a.SyncModules() {
+		if sm.Meta != nil {
+			m := *sm.Meta
+			if m.Title == "" {
+				m.Title = m.ID
+			}
+			if m.Order == 0 {
+				m.Order = meta[m.ID].Order
+			}
+			meta[m.ID] = m
+		}
+	}
 	for _, m := range a.opts.syncMeta {
 		meta[m.ID] = m
 	}
@@ -138,6 +150,8 @@ func (a *App) publishSyncNotice(n syncer.Notice) {
 		case connectors.SyncModule:
 			a.bus.Publish(events.Event{Type: events.TypeConnectorsChanged, Source: "sync", Payload: events.PluginChange{Source: "sync"}})
 		}
+		// Modules declare their own refresh events (syncer.MetaProvider).
+		PublishSyncRefresh(a.bus, "sync", a.SyncRefreshEvents(n.Module))
 		if n.Module == syncer.PreferencesModule {
 			// Settings panes (AI, module settings) and the home layout reload on this.
 			a.bus.Publish(events.Event{Type: "preferences.changed", Source: "sync",

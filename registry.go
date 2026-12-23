@@ -1,0 +1,386 @@
+package workbench
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/tp-life/workbench/ai"
+	"github.com/tp-life/workbench/apitokens"
+	"github.com/tp-life/workbench/broker"
+	"github.com/tp-life/workbench/events"
+	"github.com/tp-life/workbench/features"
+	"github.com/tp-life/workbench/host"
+	"github.com/tp-life/workbench/module"
+	"github.com/tp-life/workbench/objstore"
+	"github.com/tp-life/workbench/store"
+	"github.com/tp-life/workbench/syncer"
+	"github.com/tp-life/workbench/workspace"
+)
+
+// WithProxyResolver sets the outbound proxy resolver handed to modules (host.Context.ProxyResolver).
+func WithProxyResolver(fn func(context.Context) (string, error)) Option {
+	return func(o *options) { o.proxyResolver = fn }
+}
+
+// WithBlobChannelProvider sets the encrypted blob channel modules open through
+// host.Context.BlobChannel (default: the App's own sync engine; required with WithoutSync).
+func WithBlobChannelProvider(p syncer.BlobChannelProvider) Option {
+	return func(o *options) { o.blobProvider = p }
+}
+
+// WithDeviceInfoProvider sets how modules learn this device's ID and name (default: the sync
+// settings' device ID and name, falling back to the host name).
+func WithDeviceInfoProvider(fn func() (id, name string)) Option {
+	return func(o *options) { o.deviceInfo = fn }
+}
+
+// SyncModule is what App.Register collected from one module for multi-device sync.
+type SyncModule struct {
+	ModuleID string
+	Adapter  syncer.Adapter
+	// Meta is the module's own metadata (syncer.MetaProvider), nil when it declares none.
+	Meta *syncer.ModuleMeta
+	// Refresh lists the events to publish after remote changes were merged into the module.
+	Refresh []syncer.RefreshEvent
+}
+
+// registry holds what App.Register collects from modules.
+type registry struct {
+	mu        sync.RWMutex
+	featureOf map[string]string
+	manifests map[string]module.Manifest
+	order     []string
+	sync      []SyncModule
+}
+
+func (r *registry) setFeature(m module.Module) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.featureOf == nil {
+		r.featureOf = map[string]string{}
+		r.manifests = map[string]module.Manifest{}
+	}
+	r.featureOf[m.ID()] = module.FeatureOf(m)
+}
+
+func (r *registry) add(m module.Module, man module.Manifest) {
+	r.setFeature(m)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, seen := r.manifests[m.ID()]; !seen {
+		r.order = append(r.order, m.ID())
+	}
+	r.manifests[m.ID()] = man
+}
+
+func (r *registry) feature(id string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if f, ok := r.featureOf[id]; ok {
+		return f
+	}
+	return id
+}
+
+// registerOne runs the self-registration contract for one module: migrations, host.Registrar,
+// manifest declarations (slots, slot items, consumed capabilities, extension points), sync adapter
+// and metadata collection.
+func (a *App) registerOne(m module.Module) error {
+	if mig, ok := m.(module.Migrator); ok && !a.opts.hostSchema {
+		if err := a.store.MigrateModule(m.ID(), mig.Migrations()); err != nil {
+			return err
+		}
+	}
+	// The feature mapping is known before Register so the module's own context answers right.
+	a.reg.setFeature(m)
+
+	if r, ok := m.(host.Registrar); ok {
+		if err := r.Register(a.HostContext(m.ID())); err != nil {
+			return fmt.Errorf("register module %s: %w", m.ID(), err)
+		}
+	}
+	man := module.Describe(m)
+	for _, sl := range man.Slots {
+		a.broker.RegisterSlot(m.ID(), sl)
+	}
+	for _, item := range man.SlotItems {
+		a.broker.ContributeSlot(m.ID(), item)
+	}
+	for _, c := range man.Consumes {
+		a.broker.DeclareConsumer(m.ID(), c.ID)
+	}
+	for _, ep := range man.ExtensionPoints {
+		if err := a.broker.RegisterExtensionPoint(m.ID(), ep); err != nil {
+			return fmt.Errorf("module %s: %w", m.ID(), err)
+		}
+	}
+	if sp, ok := m.(syncer.Provider); ok {
+		if ad := sp.SyncAdapter(); ad != nil {
+			a.syncAdapters = append(a.syncAdapters, ad)
+			sm := SyncModule{ModuleID: m.ID(), Adapter: ad}
+			if mp, ok := m.(syncer.MetaProvider); ok {
+				meta := mp.SyncMeta()
+				meta.ID = ad.Module()
+				sm.Meta = &meta
+				sm.Refresh = mp.SyncRefreshEvents()
+			}
+			a.reg.mu.Lock()
+			a.reg.sync = append(a.reg.sync, sm)
+			a.reg.mu.Unlock()
+		}
+	}
+	a.reg.add(m, man)
+	a.mods = append(a.mods, m)
+	return nil
+}
+
+// ModuleEnabled reports whether module id is switched on on this device: its own switch and, for a
+// module.FeatureBinder sub-module, its parent feature's switch.
+func (a *App) ModuleEnabled(id string) bool {
+	check := func(x string) bool {
+		if a.server == nil {
+			return a.features.Enabled(x)
+		}
+		return a.server.IsModuleEnabled(x)
+	}
+	if !check(id) {
+		return false
+	}
+	if f := a.reg.feature(id); f != id {
+		return check(f)
+	}
+	return true
+}
+
+// FeatureOf returns the feature switch gating registered module id (its own ID unless it is a
+// module.FeatureBinder).
+func (a *App) FeatureOf(id string) string { return a.reg.feature(id) }
+
+// Manifest returns the manifest a registered module declared.
+func (a *App) Manifest(id string) (module.Manifest, bool) {
+	a.reg.mu.RLock()
+	defer a.reg.mu.RUnlock()
+	m, ok := a.reg.manifests[id]
+	return m, ok
+}
+
+// SyncModules returns every sync adapter collected by Register with the module's declared
+// metadata and refresh events, in registration order. Hosts running their own engine
+// (WithoutSync) register these instead of a hand-written list.
+func (a *App) SyncModules() []SyncModule {
+	a.reg.mu.RLock()
+	defer a.reg.mu.RUnlock()
+	return append([]SyncModule(nil), a.reg.sync...)
+}
+
+// SyncRefreshEvents returns the refresh events declared for sync module syncModuleID.
+func (a *App) SyncRefreshEvents(syncModuleID string) []syncer.RefreshEvent {
+	a.reg.mu.RLock()
+	defer a.reg.mu.RUnlock()
+	for _, sm := range a.reg.sync {
+		if sm.Adapter.Module() == syncModuleID {
+			return append([]syncer.RefreshEvent(nil), sm.Refresh...)
+		}
+	}
+	return nil
+}
+
+// PublishSyncRefresh publishes syncModuleID's declared refresh events on bus (source src).
+func PublishSyncRefresh(bus *events.Bus, src string, refresh []syncer.RefreshEvent) {
+	if bus == nil {
+		return
+	}
+	for _, ev := range refresh {
+		bus.Publish(events.Event{Type: ev.Type, Source: src, Summary: ev.Summary, Payload: ev.Payload})
+	}
+}
+
+// HomeCatalog aggregates systemBlocks and every registered module's home blocks (feature IDs
+// default to the module's feature switch).
+func (a *App) HomeCatalog(systemBlocks []module.HomeBlockSpec) workspace.CatalogBundle {
+	contributors := make([]any, 0, len(a.mods))
+	for _, m := range a.mods {
+		if _, ok := m.(module.HomeContributor); ok {
+			contributors = append(contributors, m)
+		}
+	}
+	return workspace.CollectHomeCatalog(systemBlocks, contributors...)
+}
+
+// HomeBlocks returns the home blocks of every registered module, in registration order.
+func (a *App) HomeBlocks() []module.HomeBlockSpec {
+	return a.HomeCatalog(nil).Specs
+}
+
+// kernelEvents are event types the kernel itself publishes; modules may subscribe to them.
+var kernelEvents = []string{
+	events.TypeTaskStarted, events.TypeTaskProgress, events.TypeTaskFinished,
+	events.TypePluginsChanged, events.TypePluginsKVChanged, events.TypeModuleDataChanged,
+	events.TypePluginNotify, events.TypePluginActivity, events.TypeConnectorsChanged,
+	events.TypeConnectorStatus, events.TypeFeaturesChanged, events.TypeSyncStatus,
+	events.TypeSyncConflict, events.TypeSyncPending, events.TypeSyncModuleChanged,
+	"preferences.changed",
+}
+
+// ValidateTopology checks the registered modules' declarations against each other and returns one
+// line per problem (nil when consistent): malformed or unregistered consumed capabilities,
+// capabilities outside their provider's namespace, malformed event types, subscriptions nobody
+// emits, and extension contributions to undeclared points. Run it in integration tests once every
+// module is registered.
+func (a *App) ValidateTopology() []string {
+	var problems []string
+	a.reg.mu.RLock()
+	order := append([]string(nil), a.reg.order...)
+	mans := make(map[string]module.Manifest, len(a.reg.manifests))
+	for k, v := range a.reg.manifests {
+		mans[k] = v
+	}
+	featureOf := make(map[string]string, len(a.reg.featureOf))
+	for k, v := range a.reg.featureOf {
+		featureOf[k] = v
+	}
+	a.reg.mu.RUnlock()
+
+	emitted := map[string]bool{}
+	for _, t := range kernelEvents {
+		emitted[t] = true
+	}
+	for _, id := range order {
+		for _, ev := range mans[id].Emits {
+			if !module.ValidEventType(ev.Type) {
+				problems = append(problems, fmt.Sprintf("%s emits malformed event type %q", id, ev.Type))
+			}
+			emitted[ev.Type] = true
+		}
+	}
+	for _, id := range order {
+		man := mans[id]
+		for _, c := range man.Consumes {
+			if !broker.ValidCapabilityID(c.ID) {
+				problems = append(problems, fmt.Sprintf("%s consumes malformed capability id %q", id, c.ID))
+				continue
+			}
+			if _, _, _, ok := a.broker.LookupCapability(c.ID); !ok && !c.Optional {
+				problems = append(problems, fmt.Sprintf("%s consumes unregistered capability %s", id, c.ID))
+			}
+		}
+		for _, typ := range man.Subscribes {
+			if !module.ValidEventType(typ) {
+				problems = append(problems, fmt.Sprintf("%s subscribes to malformed event type %q", id, typ))
+			} else if !emitted[typ] {
+				problems = append(problems, fmt.Sprintf("%s subscribes to %s, which no module emits", id, typ))
+			}
+		}
+	}
+	for _, c := range a.broker.ListCapabilities() {
+		prefix, _, _ := strings.Cut(c.ID, ".")
+		if _, registered := mans[c.ProviderID]; !registered {
+			continue // kernel or host-provided
+		}
+		if prefix != c.ProviderID && prefix != featureOf[c.ProviderID] {
+			problems = append(problems, fmt.Sprintf("capability %s is provided by %s outside its namespace", c.ID, c.ProviderID))
+		}
+	}
+	for _, p := range a.broker.ListExtensionPoints() {
+		if !p.Registered {
+			ids := make([]string, 0, len(p.Contributors))
+			for _, c := range p.Contributors {
+				ids = append(ids, c.ID)
+			}
+			problems = append(problems, fmt.Sprintf("extension point %s has contributions (%s) but no owner", p.ID, strings.Join(ids, ", ")))
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+// HostContext returns the platform-service context for moduleID (what host.Registrar modules
+// receive). Hosts may hand it to modules they still construct themselves.
+func (a *App) HostContext(moduleID string) host.Context {
+	return &hostCtx{app: a, id: moduleID}
+}
+
+type hostCtx struct {
+	app *App
+	id  string
+}
+
+var _ host.Context = (*hostCtx)(nil)
+
+func (h *hostCtx) ModuleID() string                     { return h.id }
+func (h *hostCtx) Broker() *broker.Broker               { return h.app.broker }
+func (h *hostCtx) Bus() *events.Bus                     { return h.app.bus }
+func (h *hostCtx) Store() *store.Store                  { return h.app.store }
+func (h *hostCtx) AI() *ai.Service                      { return h.app.ai }
+func (h *hostCtx) Features() *features.Registry         { return h.app.features }
+func (h *hostCtx) Capabilities() *features.Capabilities { return h.app.caps }
+func (h *hostCtx) Tokens() *apitokens.Service           { return h.app.tokens }
+func (h *hostCtx) DataDir() string                      { return h.app.brand.DataDir }
+func (h *hostCtx) ModuleEnabled(id string) bool         { return h.app.ModuleEnabled(id) }
+func (h *hostCtx) Go(name string, fn func())            { module.Go(h.id, name, fn) }
+func (h *hostCtx) ObjectStore(cfg objstore.Config) (*objstore.Client, error) {
+	return objstore.New(cfg)
+}
+
+func (h *hostCtx) ProxyResolver() func(context.Context) (string, error) {
+	if fn := h.app.opts.proxyResolver; fn != nil {
+		return fn
+	}
+	return func(context.Context) (string, error) { return "", nil }
+}
+
+func (h *hostCtx) blobProvider() syncer.BlobChannelProvider {
+	if p := h.app.opts.blobProvider; p != nil {
+		return p
+	}
+	if h.app.sync != nil {
+		return h.app.sync
+	}
+	return nil
+}
+
+func (h *hostCtx) BlobChannel(ctx context.Context, moduleID string) (*syncer.SealedBlobStore, error) {
+	if moduleID == "" {
+		moduleID = h.id
+	}
+	p := h.blobProvider()
+	if p == nil {
+		return nil, errors.New("多端同步不可用")
+	}
+	return syncer.OpenSealedBlobStore(ctx, p, moduleID)
+}
+
+func (h *hostCtx) BlobChannelHint(moduleID string) string {
+	if moduleID == "" {
+		moduleID = h.id
+	}
+	p := h.blobProvider()
+	if p == nil {
+		return "多端同步不可用"
+	}
+	if hp, ok := p.(syncer.BlobChannelHinter); ok {
+		return hp.ModuleBlobChannelHint(moduleID)
+	}
+	return ""
+}
+
+func (h *hostCtx) DeviceInfo() (string, string) {
+	if fn := h.app.opts.deviceInfo; fn != nil {
+		return fn()
+	}
+	var id, name string
+	if h.app.store != nil {
+		if cfg, err := h.app.store.GetSyncSettings(); err == nil {
+			id, name = cfg.DeviceID, cfg.DeviceName
+		}
+	}
+	if name == "" {
+		name, _ = os.Hostname()
+	}
+	return id, name
+}

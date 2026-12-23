@@ -94,6 +94,37 @@ type SlotSpec struct {
 	Description string `json:"description,omitempty"`
 }
 
+// ExtensionPointSpec declares a one-to-many aggregation point (<module>.<name>.v<N>) whose owner
+// collects results from every enabled contributor through the Broker (broker.CollectExtensions).
+type ExtensionPointSpec struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+}
+
+// EventSpec declares an event type a module publishes on the event bus.
+type EventSpec struct {
+	Type        string `json:"type"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// FeatureBinder is optionally implemented by modules whose per-device switch is another module's
+// feature (a sub-module that lives and dies with its parent). FeatureID returns that feature ID.
+type FeatureBinder interface {
+	FeatureID() string
+}
+
+// FeatureOf returns the feature switch that gates m: FeatureBinder's answer, else m's own ID.
+func FeatureOf(m Module) string {
+	if fb, ok := m.(FeatureBinder); ok {
+		if id := fb.FeatureID(); id != "" {
+			return id
+		}
+	}
+	return m.ID()
+}
+
 // ConsumedCapability declares an upstream capability dependency.
 type ConsumedCapability struct {
 	ID       string `json:"id"`
@@ -154,6 +185,13 @@ type Manifest struct {
 	Slots            []SlotSpec           `json:"slots,omitempty"`
 	Consumes         []ConsumedCapability `json:"consumes,omitempty"`
 	SlotItems        []SlotContribution   `json:"slot_items,omitempty"`
+	// ExtensionPoints are the aggregation points this module owns (registered on the Broker by
+	// App.Register; contributors attach handlers in code).
+	ExtensionPoints []ExtensionPointSpec `json:"extension_points,omitempty"`
+	// Emits lists the event types this module publishes; Subscribes the ones it listens to. The
+	// topology check reports subscriptions nobody emits.
+	Emits      []EventSpec `json:"emits,omitempty"`
+	Subscribes []string    `json:"subscribes,omitempty"`
 }
 
 // Describer is optionally implemented by modules to provide a richer manifest.

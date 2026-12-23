@@ -41,9 +41,7 @@ const MaxBlobBytes = 32 << 20 // 32 MiB per content-addressed blob
 var sha256HexRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 // BlobChannelProvider is satisfied by *syncer.Engine (ModuleBlobChannel).
-type BlobChannelProvider interface {
-	ModuleBlobChannel(ctx context.Context, module string) (syncer.Backend, []byte, error)
-}
+type BlobChannelProvider = syncer.BlobChannelProvider
 
 // Service manages content-addressed blobs under <dataDir>/module-blobs and the records HTTP API.
 type Service struct {
