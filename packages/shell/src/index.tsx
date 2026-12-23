@@ -33,6 +33,7 @@ export { createModuleContext, moduleContextFor } from './shell/moduleContext'
 // The settings panes themselves are in the "@workbench/shell/settings" entry (kept out of main bundles).
 export { tokenApi, type APIToken, type APITokenScope } from './services/apiTokens'
 export type { APITokensPaneProps } from './APITokensPane'
+export type { CapabilityBusPanelProps, CapabilityProbe } from './CapabilityBusPanel'
 export type { ModuleCollectionStat } from './ModuleDataPane'
 export {
   ConfirmModal,
@@ -62,7 +63,7 @@ export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, 
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
 export { SlotActionBar, SlotCardHost } from './SlotHost'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
-export type { SyncSettingsPaneProps, SyncModuleMeta } from './SyncSettingsPane'
+export type { SyncSettingsPaneProps, SyncModuleMeta, SyncModuleCopy, SyncPaneCopy, SyncSettings, SyncConflictView } from './SyncSettingsPane'
 export { aiApi, streamSSE, streamEvents, MODEL_PRESETS, TTS_PRESETS, type AIVoicePreviewer, type AISettings, type AIProvider, type AIMessage } from './ai'
 export type { AISettingsPaneProps } from './AISettingsPane'
 export {

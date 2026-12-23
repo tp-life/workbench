@@ -8,9 +8,18 @@ export { GeneralPane, kernelPasswordApi } from './settings/GeneralPane'
 export { FeaturesPane } from './settings/FeaturesPane'
 export { ModuleSchemaPane, type BackendManifest, type BackendSettingField } from './settings/ModuleSchemaPane'
 export { ExtensionSettingsPane } from './settings/ExtensionSettingsPane'
-export { SyncSettingsPane, type SyncSettingsPaneProps, type SyncModuleMeta } from './SyncSettingsPane'
+export {
+  SyncSettingsPane,
+  type SyncSettingsPaneProps,
+  type SyncModuleMeta,
+  type SyncModuleCopy,
+  type SyncPaneCopy,
+  type SyncSettings,
+  type SyncConflictView,
+} from './SyncSettingsPane'
+export { SyncConflictDialog } from './SyncConflictDialog'
 export { AISettingsPane, type AISettingsPaneProps } from './AISettingsPane'
 export { APITokensPane, tokenApi, type APIToken, type APITokenScope, type APITokensPaneProps } from './APITokensPane'
 export { ModuleDataExplorer, ModuleDataPane, type ModuleCollectionStat } from './ModuleDataPane'
-export { CapabilityBusPanel } from './CapabilityBusPanel'
+export { CapabilityBusPanel, type CapabilityBusPanelProps, type CapabilityProbe } from './CapabilityBusPanel'
 export type * from './settings/types'
