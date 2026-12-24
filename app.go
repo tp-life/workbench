@@ -502,7 +502,8 @@ func (a *App) Sync() *syncer.Engine { a.BuildHandler(); return a.sync }
 //  1. applies the module's SQLite migrations (module.Migrator, unless WithHostSchema);
 //  2. calls host.Registrar.Register with the module's host.Context (platform services);
 //  3. registers the manifest's slots, slot items, consumed capabilities and extension points on the Broker;
-//  4. collects its sync adapter (syncer.Provider) with metadata and refresh events (syncer.MetaProvider);
+//  4. collects its sync adapter (syncer.Provider) with metadata and refresh events (syncer.MetaProvider),
+//     and the preference specs it adds to the shared "preferences" module (syncer.PrefProvider);
 //  5. records its feature switch (module.FeatureBinder) for gating, lifecycle binding and home blocks.
 //
 // Registration order does not matter for cross-module calls: capabilities are looked up when called.

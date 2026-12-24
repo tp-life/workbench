@@ -56,6 +56,7 @@ type registry struct {
 	manifests map[string]module.Manifest
 	order     []string
 	sync      []SyncModule
+	prefs     []syncer.PrefEntitySpec
 }
 
 func (r *registry) setFeature(m module.Module) {
@@ -134,6 +135,14 @@ func (a *App) registerOne(m module.Module) error {
 			a.reg.mu.Unlock()
 		}
 	}
+	if pp, ok := m.(syncer.PrefProvider); ok {
+		if specs := pp.PrefSpecs(); len(specs) > 0 {
+			a.reg.mu.Lock()
+			a.reg.prefs = append(a.reg.prefs, specs...)
+			a.reg.mu.Unlock()
+			a.Preferences().Register(specs...)
+		}
+	}
 	a.reg.add(m, man)
 	a.mods = append(a.mods, m)
 	return nil
@@ -176,6 +185,15 @@ func (a *App) SyncModules() []SyncModule {
 	a.reg.mu.RLock()
 	defer a.reg.mu.RUnlock()
 	return append([]SyncModule(nil), a.reg.sync...)
+}
+
+// PrefSpecs returns the preference specs registered modules contributed (syncer.PrefProvider), in
+// registration order. The App's own Preferences adapter already carries them; hosts running their
+// own engine (WithoutSync) register them on their preferences adapter.
+func (a *App) PrefSpecs() []syncer.PrefEntitySpec {
+	a.reg.mu.RLock()
+	defer a.reg.mu.RUnlock()
+	return append([]syncer.PrefEntitySpec(nil), a.reg.prefs...)
 }
 
 // SyncRefreshEvents returns the refresh events declared for sync module syncModuleID.
@@ -232,6 +250,10 @@ var kernelEvents = []string{
 // capabilities outside their provider's namespace, malformed event types, subscriptions nobody
 // emits, and extension contributions to undeclared points. Run it in integration tests once every
 // module is registered.
+//
+// A subscription to an event of a module this host does not register (the event type's prefix
+// names neither a registered module nor its feature) is dormant, like an optional consumed
+// capability, and not reported: modules may listen to siblings a distribution leaves out.
 func (a *App) ValidateTopology() []string {
 	var problems []string
 	a.reg.mu.RLock()
@@ -246,6 +268,13 @@ func (a *App) ValidateTopology() []string {
 	}
 	a.reg.mu.RUnlock()
 
+	present := map[string]bool{} // module IDs and their features: owners of event type prefixes
+	for _, id := range order {
+		present[id] = true
+		if f := featureOf[id]; f != "" {
+			present[f] = true
+		}
+	}
 	emitted := map[string]bool{}
 	for _, t := range kernelEvents {
 		emitted[t] = true
@@ -272,7 +301,7 @@ func (a *App) ValidateTopology() []string {
 		for _, typ := range man.Subscribes {
 			if !module.ValidEventType(typ) {
 				problems = append(problems, fmt.Sprintf("%s subscribes to malformed event type %q", id, typ))
-			} else if !emitted[typ] {
+			} else if owner, _, _ := strings.Cut(typ, "."); !emitted[typ] && present[owner] {
 				problems = append(problems, fmt.Sprintf("%s subscribes to %s, which no module emits", id, typ))
 			}
 		}

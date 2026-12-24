@@ -48,6 +48,14 @@ type MetaProvider interface {
 	SyncRefreshEvents() []RefreshEvent
 }
 
+// PrefProvider is optionally implemented by compiled modules whose portable settings sync inside
+// the shared "preferences" module instead of a module of their own. App.Register collects the
+// specs (App.PrefSpecs) and adds them to the App's Preferences adapter; hosts running their own
+// engine add App.PrefSpecs to theirs. Orders interleave with the host's and the kernel's specs.
+type PrefProvider interface {
+	PrefSpecs() []PrefEntitySpec
+}
+
 // PendingPreviewer is optionally implemented by adapters whose remote changes are staged for the
 // user to preview and confirm instead of being applied directly (ApplyOpts.ApplyMode "preview").
 // The engine serves it at /api/sync/pending/{module}.
