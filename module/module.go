@@ -44,6 +44,11 @@ type Migration struct {
 	Version int
 	UpSQL   string
 	UpFunc  func(tx *sql.Tx) error
+	// CacheUpSQL is DDL for the module's regenerable cache tables (never synced, safe to drop). It
+	// runs on the host's cache database (store.CacheDB, e.g. a separate cache.db) and on the main
+	// database when the host has none. With a separate cache database it commits on its own before
+	// UpSQL, so it must be safe to run again (CREATE … IF NOT EXISTS, DROP … IF EXISTS).
+	CacheUpSQL string
 	// LegacyTables names tables a migration may create outside the module's table namespace. Only
 	// for modules extracted from the flagship whose tables predate the namespace rule (e.g. the
 	// deploy module's hosts / deployments); new tables must use the module prefix.

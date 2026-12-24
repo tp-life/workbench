@@ -52,6 +52,10 @@ imports another module's code, and the host wires nothing by hand.
   atomic versions with automatic rollback. The registration (source, repo, version) syncs; binaries,
   sockets, tokens and logs never do. Installing and starting are refused unless
   `Module.InstallAllowed` says so.
+- **Cache-table migrations** (v0.5.2): a module's migrations may carry `CacheUpSQL`: DDL for regenerable cache tables. It runs on the
+  host's cache database (`store.WithCacheDB`, such as the flagship's `cache.db`) and on the main
+  database when there is none; the version is tracked once, in the main database. Make it safe to
+  run again (`IF NOT EXISTS`).
 
 ### Upgrading from v0.4
 

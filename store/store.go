@@ -394,6 +394,13 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 	if err != nil {
 		return err
 	}
+	separateCache := s.cacheDB != nil && s.cacheDB != s.db
+	var beforeCache map[string]bool
+	if separateCache {
+		if beforeCache, err = listTables(s.cacheDB); err != nil {
+			return err
+		}
+	}
 	legacy := map[string]bool{}
 	for _, m := range migrations {
 		for _, t := range m.LegacyTables {
@@ -405,9 +412,20 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 		if m.Version <= current {
 			continue
 		}
+		if separateCache && strings.TrimSpace(m.CacheUpSQL) != "" {
+			if _, err := s.cacheDB.Exec(m.CacheUpSQL); err != nil {
+				return fmt.Errorf("module %s migration v%d cache sql: %w", moduleID, m.Version, err)
+			}
+		}
 		tx, err := s.db.Begin()
 		if err != nil {
 			return err
+		}
+		if !separateCache && strings.TrimSpace(m.CacheUpSQL) != "" {
+			if _, err := tx.Exec(m.CacheUpSQL); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("module %s migration v%d cache sql: %w", moduleID, m.Version, err)
+			}
 		}
 		if strings.TrimSpace(m.UpSQL) != "" {
 			if _, err := tx.Exec(m.UpSQL); err != nil {
@@ -436,17 +454,30 @@ func (s *Store) MigrateModule(moduleID string, migrations []module.Migration) er
 		current = m.Version
 	}
 
+	check := func(before, after map[string]bool) error {
+		for tbl := range after {
+			if before[tbl] || legacy[tbl] {
+				continue
+			}
+			if tbl != moduleID && !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) && (singularPrefix == "" || !strings.HasPrefix(tbl, singularPrefix)) {
+				return fmt.Errorf("%w: module %q created table %q (must start with %q)", ErrNamespaceViolation, moduleID, tbl, prefix)
+			}
+		}
+		return nil
+	}
 	afterTables, err := s.listUserTables()
 	if err != nil {
 		return err
 	}
-	for tbl := range afterTables {
-		if beforeTables[tbl] || legacy[tbl] {
-			continue
+	if err := check(beforeTables, afterTables); err != nil {
+		return err
+	}
+	if separateCache {
+		afterCache, err := listTables(s.cacheDB)
+		if err != nil {
+			return err
 		}
-		if tbl != moduleID && !strings.HasPrefix(tbl, prefix) && !strings.HasPrefix(tbl, altPrefix) && (singularPrefix == "" || !strings.HasPrefix(tbl, singularPrefix)) {
-			return fmt.Errorf("%w: module %q created table %q (must start with %q)", ErrNamespaceViolation, moduleID, tbl, prefix)
-		}
+		return check(beforeCache, afterCache)
 	}
 	return nil
 }
@@ -460,8 +491,10 @@ func (s *Store) ModuleSchemaVersion(moduleID string) (int, error) {
 	return v, err
 }
 
-func (s *Store) listUserTables() (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+func (s *Store) listUserTables() (map[string]bool, error) { return listTables(s.db) }
+
+func listTables(db *sql.DB) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		return nil, err
 	}
