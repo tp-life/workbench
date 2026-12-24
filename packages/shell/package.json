@@ -19,6 +19,10 @@
     "./settings": {
       "types": "./dist/settings.d.ts",
       "import": "./dist/settings.js"
+    },
+    "./reading": {
+      "types": "./dist/reading.d.ts",
+      "import": "./dist/reading.js"
     }
   },
   "files": [

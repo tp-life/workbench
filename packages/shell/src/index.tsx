@@ -393,7 +393,7 @@ export {
   type SynthPreset,
 } from './services/media/audio'
 export { VideoPlayerProvider, useVideoPlayer, type VideoDisplayMode, type VideoPlatform, type VideoPlayerApi, type VideoSlotRegistration, type VideoTrack } from './services/media/video'
-export { AudioFloatingDock, VideoFloatingDock, configureMediaDocks, type DockLaterApi, type MediaDocksConfig } from './services/media/docks'
+export { AudioFloatingDock, VideoFloatingDock, configureMediaDocks, useHostLater, type DockLaterApi, type MediaDocksConfig } from './services/media/docks'
 export {
   CoverThumb as MediaCoverThumb,
   InlineActiveProgress as AudioActiveProgress,

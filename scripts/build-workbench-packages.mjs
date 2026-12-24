@@ -80,7 +80,7 @@ const packages = [
   {
     name: '@workbench/shell',
     dir: path.join(repoRoot, 'packages/shell'),
-    entries: { index: 'src/index.tsx', standalone: 'src/standalone.tsx', settings: 'src/settings.ts' },
+    entries: { index: 'src/index.tsx', standalone: 'src/standalone.tsx', settings: 'src/settings.ts', reading: 'src/reading.ts' },
   },
 ]
 

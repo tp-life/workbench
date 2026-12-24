@@ -12,10 +12,12 @@ import { useVideoPlayer } from './video'
 export interface DockLaterApi {
   isLater(articleId: string): boolean
   toggleLater(articleId: string, reason?: string): void | Promise<void>
+  /** How many items the later list holds (optional). */
+  count?: number
 }
 
 export interface MediaDocksConfig {
-  /** Hook for the 「稍后看」 toggle on article tracks. */
+  /** Hook for the 「稍后看」 toggle on article tracks (modules read it through useHostLater). */
   useLater?: () => DockLaterApi
   /** Button that saves a track's article (rendered next to the later toggle). */
   CollectButton?: ComponentType<{ articleId: string; className?: string }>
@@ -34,6 +36,16 @@ const noLaterHook = () => noLater
 export function useDockLater(): DockLaterApi & { enabled: boolean } {
   const api = (docks.useLater || noLaterHook)()
   return docks.useLater ? { isLater: api.isLater, toggleLater: api.toggleLater, enabled: true } : noLater
+}
+
+/**
+ * The distribution's 「稍后看」 list (configureMediaDocks useLater) for modules: enabled is false and
+ * nothing is later when the distribution has none.
+ */
+export function useHostLater(): { enabled: boolean; count: number; isLater: (articleId: string) => boolean; toggleLater: (articleId: string, reason?: string) => Promise<void> } {
+  const api = (docks.useLater || noLaterHook)()
+  if (!docks.useLater) return { enabled: false, count: 0, isLater: () => false, toggleLater: async () => {} }
+  return { enabled: true, count: api.count || 0, isLater: api.isLater, toggleLater: async (id, reason) => void (await api.toggleLater(id, reason)) }
 }
 
 export function DockCollectButton(props: { articleId: string; className?: string }) {

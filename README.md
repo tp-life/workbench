@@ -101,6 +101,11 @@ createWorkbenchApp({
   plugins) and render plugin and SDK contributions alike; outside a shell pass `ctx`.
 - Settings panes (sync, AI, API tokens, module data, capability bus) are exported from
   `@workbench/shell/settings`, so a distribution's main chunk stays small.
+- Reading views share pieces: `@workbench/ui` has the selection toolbar (`useSelectionToolbar`,
+  `SELECTION_PROMPTS`), `@workbench/shell/reading` the AI companion (`AICompanionPanel`: SSE chat
+  endpoint, optional kept conversation and save-to-note callback; it renders answers with the
+  host's `Markdown`). `useHostLater` exposes the distribution's 稍后看 list (`configureMediaDocks`
+  `useLater`) to modules.
 
 ### Upgrading from v0.3
 
