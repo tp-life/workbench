@@ -270,6 +270,7 @@ export function createModuleContext(moduleId: string, deps: ModuleContextDeps): 
     ui: {
       confirm: (opts) => hostUI.confirm(opts),
       openDrawer: (opts) => hostUI.openDrawer(opts),
+      openModal: (opts) => hostUI.openModal(opts),
       toast: (opts) => hostUI.toast(opts),
       openSettings,
       openPalette: () => window.dispatchEvent(new Event(openPaletteEvent())),

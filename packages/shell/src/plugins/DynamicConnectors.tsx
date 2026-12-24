@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Copy, Download, ExternalLink, FileCode2, Loader2, Play, Plug, RefreshCw, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
 import { api, formatTime } from './host'
 import { useShell } from './host'
@@ -8,6 +8,7 @@ import { Switch } from '@workbench/ui'
 import { copyText } from './clipboard'
 import { putConnector, refreshConnectors, usePlugins } from './store'
 import { InstallConfirm, InstallJobLog, useConnectorInstall } from './ConnectorInstaller'
+import { ConnectorSourceTabs, ManagedInstallWizard, ManagedPendingPanel, ManagedRuntimePanel, type ConnectorAddSource } from './ManagedConnectors'
 import type { ConnectorInstallHints, ConnectorInstallMethod, ConnectorServiceRefInfo, ConnectorServiceSpec, DynamicConnectorInfo } from './types'
 
 /*
@@ -59,6 +60,13 @@ const STATE_META: Record<DynamicConnectorInfo['local_state'], { label: string; t
 
 /** Local state × health in one pill. */
 export function DynLocalStatePill({ c }: { c: DynamicConnectorInfo }) {
+  if (c.runtime_mode === 'managed') {
+    if (c.local_state === 'pending_local') return <Pill tone="info">待在本机安装</Pill>
+    const ps = c.managed?.process?.state
+    if (c.local_state === 'enabled' && ps === 'crashed') return <Pill tone="error" dot>已熔断</Pill>
+    if (c.local_state === 'enabled' && (ps === 'stopped' || !ps)) return <Pill tone="neutral" dot>已停止</Pill>
+    if (c.local_state === 'enabled' && (ps === 'starting' || ps === 'backoff')) return <Pill tone="warn" dot>{ps === 'starting' ? '启动中' : '等待重启'}</Pill>
+  }
   if (c.local_state === 'enabled') {
     const s = c.status.state
     if (s === 'ok') return <Pill tone="ok" dot>已连接</Pill>
@@ -628,7 +636,32 @@ interface ProbeResult {
 }
 
 /** ＋ 添加外部连接器: address & auth → probe → preview (ID, scope, permissions) → how it runs. */
-export function AddConnectorWizard({ onDone, onCancel, onNotify }: { onDone: (id: string) => void; onCancel: () => void; onNotify: (msg: string, isError?: boolean) => void }) {
+/**
+ * 添加外部连接器: install a managed connector (GitHub release / local archive, run by the panel)
+ * or connect a program that already runs somewhere (remote address).
+ */
+export function AddConnectorWizard(props: { onDone: (id: string) => void; onCancel: () => void; onNotify: (msg: string, isError?: boolean) => void }) {
+  const [source, setSource] = useState<ConnectorAddSource>('github')
+  return (
+    <div className="space-y-4 text-xs">
+      <Suspense fallback={<Loader2 className="h-4 w-4 animate-spin text-muted" />}>
+        <ConnectorSourceTabs value={source} onChange={setSource} />
+        {source === 'remote' ? (
+          <RemoteConnectorWizard {...props} />
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+              <Plug className="h-4 w-4 text-primary" /> {source === 'github' ? '从 GitHub 安装托管连接器' : '导入本地压缩包'}
+            </div>
+            <ManagedInstallWizard key={source} source={source} onDone={props.onDone} onCancel={props.onCancel} onNotify={props.onNotify} />
+          </div>
+        )}
+      </Suspense>
+    </div>
+  )
+}
+
+function RemoteConnectorWizard({ onDone, onCancel, onNotify }: { onDone: (id: string) => void; onCancel: () => void; onNotify: (msg: string, isError?: boolean) => void }) {
   const { privateNet } = usePlugins()
   const [step, setStep] = useState<WizardStep>('connect')
   const [baseURL, setBaseURL] = useState('')
@@ -1025,6 +1058,7 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
   const { connectorPermLabels } = usePlugins()
   const [busy, setBusy] = useState('')
   const pending = c.local_state === 'pending_local' || c.local_state === 'pending_trust'
+  const managed = c.runtime_mode === 'managed'
 
   const act = async (key: string, fn: () => Promise<DynamicConnectorInfo | void>, ok?: string) => {
     setBusy(key)
@@ -1040,20 +1074,24 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
   }
 
   const setEnabled = (on: boolean) =>
-    act('enabled', () => dyn<DynamicConnectorInfo>(`/${enc(c.id)}/local`, 'PUT', { enabled: on }), on ? `已在本机启用 ${c.name}` : `已停用 ${c.name}（程序仍在运行）`)
+    act('enabled', () => dyn<DynamicConnectorInfo>(`/${enc(c.id)}/local`, 'PUT', { enabled: on }), on ? `已在本机启用 ${c.name}` : managed ? `已停用 ${c.name}，托管进程已停止` : `已停用 ${c.name}（程序仍在运行）`)
 
   const remove = () =>
     confirm({
       title: `删除外部连接器「${c.name}」？`,
-      description: '会从所有同步的设备上移除这条登记，并清除本机的启用状态与缓存。不会停止或卸载外部程序，它自己的数据也不受影响。',
-      options: c.local?.service_spec?.ref
-        ? [{ id: 'service', label: '同时停止并删除这台设备上生成的服务', hint: c.local.service_spec.ref, defaultChecked: false, danger: true }]
-        : undefined,
+      description: managed
+        ? '会从所有同步的设备上移除这条登记，并在本机停止托管进程、删除已安装的程序文件和日志。其他设备上已安装的副本在它们下次同步后停止运行。'
+        : '会从所有同步的设备上移除这条登记，并清除本机的启用状态与缓存。不会停止或卸载外部程序，它自己的数据也不受影响。',
+      options: managed
+        ? [{ id: 'purge', label: '同时删除它在本机的专属数据目录', hint: c.managed?.data_dir, defaultChecked: false, danger: true }]
+        : c.local?.service_spec?.ref
+          ? [{ id: 'service', label: '同时停止并删除这台设备上生成的服务', hint: c.local.service_spec.ref, defaultChecked: false, danger: true }]
+          : undefined,
       confirmLabel: '删除',
       danger: true,
       onConfirm: async (checked) => {
         try {
-          await dyn(`/${enc(c.id)}${checked.service ? '?remove_service=1' : ''}`, 'DELETE')
+          await dyn(`/${enc(c.id)}${checked.service ? '?remove_service=1' : checked.purge ? '?purge_data=1' : ''}`, 'DELETE')
           await refreshConnectors()
           onNotify(`已删除 ${c.name}`)
           onRemoved()
@@ -1074,7 +1112,9 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
             {c.version && <Tag mono>v{c.version}</Tag>}
           </div>
           {c.manifest?.description && <div className="mt-1 text-muted">{c.manifest.description}</div>}
-          <div className="mt-1 break-all font-mono text-[11.5px] text-muted-soft">{c.effective_url || c.base_url}</div>
+          <div className="mt-1 break-all font-mono text-[11.5px] text-muted-soft">
+            {managed ? (c.managed?.source === 'github' ? `由面板主进程托管 · github.com/${c.managed?.repo}` : '由面板主进程托管 · 本地压缩包') : c.effective_url || c.base_url}
+          </div>
           {c.local_state === 'enabled' && c.status.message && <div className={`mt-1 ${c.status.state === 'error' ? 'text-tone-error' : 'text-muted'}`}>{c.status.message}</div>}
         </div>
         {(c.local_state === 'enabled' || c.local_state === 'disabled') && (
@@ -1085,7 +1125,15 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
         )}
       </div>
 
-      {pending && (
+      {managed && !c.managed?.installed && (
+        <Section title="来自其他设备的托管连接器" hint="登记已同步；程序文件、端口与运行时令牌只属于各自的设备">
+          <Suspense fallback={<Loader2 className="h-4 w-4 animate-spin text-muted" />}>
+            <ManagedPendingPanel c={c} onNotify={onNotify} />
+          </Suspense>
+        </Section>
+      )}
+
+      {pending && !managed && (
         <Section
           title={c.local_state === 'pending_local' ? '来自其他设备的连接器' : '需要重新确认'}
           hint={
@@ -1122,7 +1170,15 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
         </div>
       )}
 
-      {c.local_state !== 'pending_local' && c.local && (
+      {managed && c.managed?.installed && (
+        <Section title="本机托管" hint="进程随面板启停；地址、令牌与日志只属于这台设备，不会同步">
+          <Suspense fallback={<Loader2 className="h-4 w-4 animate-spin text-muted" />}>
+            <ManagedRuntimePanel c={c} onNotify={onNotify} />
+          </Suspense>
+        </Section>
+      )}
+
+      {!managed && c.local_state !== 'pending_local' && c.local && (
         <Section
           title="本机"
           hint="只属于这台设备，不会同步"
@@ -1154,11 +1210,13 @@ export function DynamicConnectorDetail({ c, onRemoved, onNotify }: { c: DynamicC
         </Section>
       )}
 
-      <Section title="连接（同步到所有设备）">
-        <PortableSettings key={c.updated_at} c={c} busy={busy} act={act} />
-      </Section>
+      {!managed && (
+        <Section title="连接（同步到所有设备）">
+          <PortableSettings key={c.updated_at} c={c} busy={busy} act={act} />
+        </Section>
+      )}
 
-      {(c.install_hints?.install || c.install_hints?.homepage) && (
+      {!managed && (c.install_hints?.install || c.install_hints?.homepage) && (
         <Section title="安装提示">
           <InstallHintsPanel id={c.id} hints={c.install_hints} connector={c} />
         </Section>
@@ -1318,7 +1376,7 @@ export function DynamicConnectorListItem({ c, active, onSelect }: { c: DynamicCo
           ) : null}
         </span>
       </div>
-      <div className="mt-0.5 hidden truncate text-[11px] text-muted md:block">{SCOPE_LABEL[c.scope]} · 外部程序</div>
+      <div className="mt-0.5 hidden truncate text-[11px] text-muted md:block">{c.runtime_mode === 'managed' ? `面板托管 · ${c.managed?.source === 'github' ? 'GitHub' : '本地压缩包'}` : `${SCOPE_LABEL[c.scope]} · 外部程序`}</div>
     </button>
   )
 }

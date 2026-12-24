@@ -1,7 +1,8 @@
-import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
+import { Component, Suspense, useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
 import { Bookmark, FileText, Loader2, NotebookPen, Puzzle, Sparkles } from 'lucide-react'
-import type { ActionSlotContribution, CardSlotContribution, CleanupFn, WorkbenchModuleContext } from '@workbench/sdk'
-import type { WorkbenchBrokerRuntime } from './broker'
+import type { ActionSlotContribution, CardSlotContribution, CleanupFn, PanelSlotContribution, WorkbenchModuleContext } from '@workbench/sdk'
+import { useSlotPanels } from './slotHooks'
+import { getSlotHostBroker } from './slotBroker'
 import { hostToast } from './services/hostUI'
 import { PluginMount } from './plugins/PluginMount'
 import { usePlugins, type MountFn } from './plugins/store'
@@ -13,12 +14,7 @@ import { usePlugins, type MountFn } from './plugins/store'
  * contributes to the slot.
  */
 
-let shellBroker: WorkbenchBrokerRuntime | null = null
-
-/** Set by the shell: the broker slot hosts read. */
-export function setSlotHostBroker(b: WorkbenchBrokerRuntime) {
-  shellBroker = b
-}
+export { setSlotHostBroker } from './slotBroker'
 
 /** An action entry as the broker holds it: SDK contributions (run gets the contributor's ctx) or a host's own. */
 type ActionEntry<T> = Omit<ActionSlotContribution<T>, 'run'> & { title?: string; run: (payload: T, ctx?: WorkbenchModuleContext) => unknown }
@@ -30,7 +26,7 @@ type CardEntry<T> = PluginCardEntry | CardSlotContribution<T>
 const noop = () => {}
 
 function useSlotEntries<T>(kind: 'actions' | 'cards', slot: string, payload: unknown, ctx?: WorkbenchModuleContext): T[] {
-  const rt = shellBroker
+  const rt = getSlotHostBroker()
   const [, bump] = useReducer((n: number) => n + 1, 0)
   useEffect(() => (rt ? rt.subscribe(bump) : ctx ? ctx.slots.subscribe(bump) : noop), [rt, ctx])
   useEffect(() => rt?.touchSlot(slot), [rt, slot])
@@ -207,4 +203,46 @@ function ShadowCard<TPayload>({ card, payload, ctx }: { card: CardSlotContributi
   }, [card, ctx, payload])
 
   return <div ref={hostRef} />
+}
+
+// ---------------------------------------------------------------- panels (v0.5)
+
+class PanelBoundary extends Component<{ title: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    if (this.state.failed) return <div className="ui-card px-3 py-2 text-[12px] text-muted">「{this.props.title}」加载失败</div>
+    return this.props.children
+  }
+}
+
+export interface SlotPanelsProps<TPayload> {
+  slot: string
+  payload: TPayload
+  /** The host's module context (needed only outside a workbench shell). */
+  ctx?: WorkbenchModuleContext
+  /** Wraps each panel (e.g. in the container's section card); default: as is. */
+  wrap?: (panel: PanelSlotContribution<TPayload>, body: ReactNode) => ReactNode
+}
+
+/** Renders the enabled panels of a panel slot in order, each behind an error boundary. */
+export function SlotPanels<TPayload = Record<string, unknown>>({ slot, payload, ctx, wrap }: SlotPanelsProps<TPayload>) {
+  const panels = useSlotPanels<TPayload>(slot, payload, ctx)
+  return (
+    <>
+      {panels.map((p) => {
+        const Render = p.render
+        const body = (
+          <PanelBoundary title={p.title}>
+            <Suspense fallback={<div className="ui-skeleton h-16 rounded-xl" />}>
+              <Render payload={payload} ctx={ctx as WorkbenchModuleContext} />
+            </Suspense>
+          </PanelBoundary>
+        )
+        return <span key={`${p.contributorId}:${p.id}`} className="contents">{wrap ? wrap(p, body) : body}</span>
+      })}
+    </>
+  )
 }

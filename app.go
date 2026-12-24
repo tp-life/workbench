@@ -68,6 +68,9 @@ type options struct {
 	tokenPrefix   string
 	featureCat    []features.Feature
 	capRules      []features.CapRule
+	proxyResolver func(context.Context) (string, error)
+	blobProvider  syncer.BlobChannelProvider
+	deviceInfo    func() (id, name string)
 }
 
 // WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
@@ -290,6 +293,7 @@ type App struct {
 	sync         *syncer.Engine
 	prefs        *syncer.PreferencesAdapter
 	opts         options
+	reg          registry
 
 	server *core.Server
 }
@@ -403,12 +407,8 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 
 func newDefaultBroker(app *App, resolved *ResolvedBrand) *broker.Broker {
 	return broker.New(
-		func(id string) bool {
-			if app.server == nil {
-				return true
-			}
-			return app.server.IsModuleEnabled(id)
-		},
+		// Before the server exists (registration, tests) the feature registry still answers.
+		app.ModuleEnabled,
 		func() bool {
 			return !resolved.IsServer() || resolved.AllowExec
 		},
@@ -498,28 +498,19 @@ func (a *App) SyncAdapters() []syncer.Adapter {
 // registration: modules registered afterwards do not take part in sync.
 func (a *App) Sync() *syncer.Engine { a.BuildHandler(); return a.sync }
 
-// Register attaches one or more feature modules, immediately applying any module-scoped SQLite
-// migrations (`module.Migrator`) and registering declared slots/contributions on the Broker.
+// Register attaches one or more feature modules. For each, in order, it:
+//  1. applies the module's SQLite migrations (module.Migrator, unless WithHostSchema);
+//  2. calls host.Registrar.Register with the module's host.Context (platform services);
+//  3. registers the manifest's slots, slot items, consumed capabilities and extension points on the Broker;
+//  4. collects its sync adapter (syncer.Provider) with metadata and refresh events (syncer.MetaProvider);
+//  5. records its feature switch (module.FeatureBinder) for gating, lifecycle binding and home blocks.
+//
+// Registration order does not matter for cross-module calls: capabilities are looked up when called.
 func (a *App) Register(mods ...module.Module) error {
 	for _, m := range mods {
-		if mig, ok := m.(module.Migrator); ok && !a.opts.hostSchema {
-			if err := a.store.MigrateModule(m.ID(), mig.Migrations()); err != nil {
-				return err
-			}
+		if err := a.registerOne(m); err != nil {
+			return err
 		}
-		man := module.Describe(m)
-		for _, sl := range man.Slots {
-			a.broker.RegisterSlot(m.ID(), sl)
-		}
-		for _, item := range man.SlotItems {
-			a.broker.ContributeSlot(m.ID(), item)
-		}
-		if sp, ok := m.(syncer.Provider); ok {
-			if ad := sp.SyncAdapter(); ad != nil {
-				a.syncAdapters = append(a.syncAdapters, ad)
-			}
-		}
-		a.mods = append(a.mods, m)
 	}
 	return nil
 }
@@ -605,8 +596,10 @@ func (a *App) BuildHandler() http.Handler {
 			if cp, ok := m.(CapRuleProvider); ok {
 				rules = append(rules, cp.CapabilityRules()...)
 			}
-			if lc, ok := m.(module.Lifecycle); ok && !a.opts.hostLifecycle && a.features.Has(m.ID()) {
-				a.features.Bind(m.ID(), lc)
+			if lc, ok := m.(module.Lifecycle); ok && !a.opts.hostLifecycle {
+				if fid := a.reg.feature(m.ID()); a.features.Has(fid) {
+					a.features.Bind(fid, lc)
+				}
 			}
 		}
 		srv.APIMiddleware = append(srv.APIMiddleware, features.NewCapGate(a.caps, rules...).Middleware)
@@ -622,7 +615,7 @@ func (a *App) Run(ctx context.Context) error {
 	handler := a.BuildHandler()
 	if !a.opts.hostLifecycle {
 		for _, m := range a.mods {
-			if a.server.IsModuleEnabled(m.ID()) {
+			if a.ModuleEnabled(m.ID()) {
 				if lc, ok := m.(module.Lifecycle); ok {
 					lc.Start()
 				}

@@ -127,6 +127,27 @@ export interface HostUIApi {
     render: (props: { close: () => void }) => ReactNode
   }): CleanupFn
   toast(opts: ToastOptions): void
+  /**
+   * Opens a centered modal in the shell's style, rendered at the root (no mount point needed), so a
+   * module's UI capability (e.g. `<module>.open_<entity>.v1`) can show its own dialog for any caller.
+   * Returns a function that closes it.
+   */
+  openModal(opts: ModalOptions): CleanupFn
+}
+
+export interface ModalOptions {
+  title: string
+  description?: string
+  /** Max width in px (default 560). */
+  width?: number
+  /** Called once the modal closed (by close(), Escape or the backdrop). */
+  onClose?: () => void
+  /**
+   * v0.5: render() draws its own dialog (e.g. a module's existing modal component); the host only
+   * mounts it at the root, without its own frame, title or backdrop.
+   */
+  chromeless?: boolean
+  render: (props: { close: () => void }) => ReactNode
 }
 
 // ---------------- Bidirectional Capability & Slot Broker ----------------
@@ -155,6 +176,133 @@ export interface CardSlotContribution<TPayload = any> {
     payload: TPayload,
     ctx: WorkbenchModuleContext,
   ) => CleanupFn | void
+}
+
+// ---------------- Declarative container slots (v0.5) ----------------
+//
+// A container module (e.g. an editor) declares the slots it opens and renders whatever enabled
+// modules contribute; it never names a contributor. Contributors attach in their setup(ctx).
+//
+// Slot kinds:
+//   action / selection-action — buttons (ActionSlotContribution; the payload is the container's,
+//                               e.g. the current selection for selection-action)
+//   card                      — ShadowRoot cards (CardSlotContribution)
+//   slash-command             — command-menu items that insert content (SlashSlotContribution)
+//   block                     — embedded content blocks (BlockSlotContribution)
+//   panel                     — React sections rendered inside the container's page (PanelSlotContribution)
+
+export type SlotKind = 'action' | 'card' | 'slash-command' | 'block' | 'selection-action' | 'panel'
+
+export interface DeclaredSlotSpec {
+  id: string
+  ownerId: string
+  kind: SlotKind
+  title: string
+  description?: string
+}
+
+/** What a slash command (or other inserting contribution) may do inside the container. */
+export interface CommandInsertContext {
+  /** Inserts Markdown at the cursor (the container converts it to its own document model). */
+  insertMarkdown: (md: string) => void
+  /** Inserts a block of a contributed type (see BlockSlotContribution.dataAttr) with its attributes. */
+  insertBlock: (blockType: string, attrs: Record<string, any>) => void
+  /** Opens a popover anchored at the cursor (rect is null when the container has no caret). */
+  openPopover: (render: (props: { rect: DOMRect | null; close: () => void }) => ReactNode) => void
+  /** Opens a modal over the container. */
+  openModal: (render: (props: { close: () => void }) => ReactNode, opts?: { title?: string; width?: number }) => void
+  rect: DOMRect | null
+  /** Container-specific context (e.g. the open document's id and read-only state). */
+  meta: Record<string, any>
+}
+
+export interface SlashSlotContribution {
+  id: string
+  contributorId: string
+  target: string
+  title: string
+  hint?: string
+  icon?: string | ComponentType<{ className?: string }>
+  keywords?: string
+  group?: string
+  badge?: string
+  when?: (meta: Record<string, any>) => boolean
+  /**
+   * Short label when the container may also offer this command as a toolbar button (containers
+   * without a toolbar ignore it). insertCtx.rect is then the button's rect.
+   */
+  toolbarLabel?: string
+  run: (insertCtx: CommandInsertContext, ctx: WorkbenchModuleContext) => void | Promise<void>
+}
+
+/** Props of a contributed block renderer. */
+export interface BlockRenderProps<TAttrs = Record<string, any>> {
+  attrs: TAttrs
+  editable: boolean
+  meta?: Record<string, any>
+  onUpdateAttrs?: (patch: Partial<TAttrs>) => void
+  onRemove?: () => void
+}
+
+/**
+ * A content block a module embeds in a container's documents. The container stores the block as
+ * an element carrying `dataAttr` plus its raw attributes, and must keep a block whose contributor
+ * is missing or switched off **byte for byte** (raw attributes untouched, shown via fallbackText or
+ * a neutral placeholder), so disabling a module never loses content.
+ */
+export interface BlockSlotContribution<TAttrs = Record<string, any>> {
+  id: string
+  contributorId: string
+  target: string
+  /** HTML data attribute marking the block, e.g. "data-chart"; unique per container slot. */
+  dataAttr: string
+  /** Parses the element's raw string attributes; null rejects the element (it stays raw). */
+  parseAttrs: (rawAttrs: Record<string, string>) => TAttrs | null
+  /** Serializes the block's attributes back to raw string attributes (inverse of parseAttrs). */
+  serializeAttrs: (attrs: TAttrs) => Record<string, string>
+  /** Markdown / plain-text form for export, search and previews. */
+  serializeMarkdown: (attrs: TAttrs) => string
+  render: ComponentType<BlockRenderProps<TAttrs>>
+  /** Short text shown when the block cannot render (contributor off, render failed). */
+  fallbackText?: (attrs: TAttrs) => string
+  /**
+   * Optional follow-up offered when the user deletes the block in an editable container, e.g. also
+   * deleting the record it references. The container shows the message with these actions next to
+   * an undo, and drops the prompt when the block comes back (cut and paste).
+   */
+  removal?: BlockRemovalPrompt<TAttrs>
+}
+
+/** Props of a contributed panel: the container's payload and the contributing module's context. */
+export interface PanelRenderProps<TPayload = any> {
+  payload: TPayload
+  ctx: WorkbenchModuleContext
+}
+
+/**
+ * A section a module renders inside another module's page (e.g. a project's 日程 panel). Unlike
+ * cards it shares the page's DOM and styles; the container wraps each panel in an error boundary
+ * and orders them by `order` (then contributor).
+ */
+export interface PanelSlotContribution<TPayload = any> {
+  id: string
+  contributorId: string
+  target: string
+  title: string
+  /** Lower first; default 100. */
+  order?: number
+  when?: (payload: TPayload) => boolean
+  render: ComponentType<PanelRenderProps<TPayload>>
+}
+
+export interface BlockRemovalPrompt<TAttrs = Record<string, any>> {
+  message: string
+  actions: {
+    label: string
+    danger?: boolean
+    /** Resolves to a short confirmation for a toast (or nothing); rejecting reports the error. */
+    run: (attrs: TAttrs) => Promise<string | void>
+  }[]
 }
 
 export interface BrokerCapabilityStatus {
@@ -192,13 +340,28 @@ export interface BrokerSlotTopology {
   }[]
 }
 
+/** A backend aggregation point (v0.5) and its contributors. */
+export interface BrokerExtensionPoint {
+  id: string
+  title: string
+  description?: string
+  owner_id: string
+  owner_available: boolean
+  /** False for contributions whose point nobody declared. */
+  registered: boolean
+  contributors: { id: string; available: boolean }[]
+}
+
 export interface BrokerTopologySnapshot {
   capabilities: BrokerCapabilityStatus[]
   slots: BrokerSlotTopology[]
+  /** v0.5: backend extension points (absent from older hosts). */
+  extensions?: BrokerExtensionPoint[]
   stats: {
     total_capabilities: number
     available_capabilities: number
     total_slots: number
+    total_extension_points?: number
     total_calls: number
   }
 }
@@ -234,6 +397,22 @@ export interface SlotRegistryClient {
   getActions<TPayload = any>(targetSlot: string, payload?: TPayload): ActionSlotContribution<TPayload>[]
   contributeCard<TPayload = any>(contribution: CardSlotContribution<TPayload>): CleanupFn
   getCards<TPayload = any>(targetSlot: string, payload?: TPayload): CardSlotContribution<TPayload>[]
+  /** v0.5: declares a slot this module owns (its ID must start with the module ID). */
+  declareSlot(spec: Omit<DeclaredSlotSpec, 'ownerId'>): CleanupFn
+  /** v0.5: the declared spec of a slot, if its owner declared it. */
+  getSlot(slotId: string): DeclaredSlotSpec | null
+  /** v0.5: adds a slash command to a container's slash-command slot. */
+  contributeSlash(contribution: SlashSlotContribution): CleanupFn
+  /** v0.5: enabled slash commands of a slot whose `when(meta)` matches; run gets the contributor's ctx. */
+  getSlash(targetSlot: string, meta?: Record<string, any>): SlashSlotContribution[]
+  /** v0.5: adds a content block type to a container's block slot. */
+  contributeBlock<TAttrs = Record<string, any>>(contribution: BlockSlotContribution<TAttrs>): CleanupFn
+  /** v0.5: enabled block types of a slot. */
+  getBlocks(targetSlot: string): BlockSlotContribution[]
+  /** Adds a panel to a panel slot; it renders with the contributing module's context. */
+  contributePanel<TPayload = any>(contribution: PanelSlotContribution<TPayload>): CleanupFn
+  /** Enabled panels of a panel slot whose `when(payload)` matches, in order. */
+  getPanels<TPayload = any>(targetSlot: string, payload?: TPayload): PanelSlotContribution<TPayload>[]
   subscribe(cb: () => void): CleanupFn
 }
 

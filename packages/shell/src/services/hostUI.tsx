@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { ConfirmOptions, HostUIApi, RouteTarget, ToastOptions } from '@workbench/sdk'
-import { UIConfirmProvider, type DiscardConfirm } from '@workbench/ui'
+import type { ConfirmOptions, HostUIApi, ModalOptions, RouteTarget, ToastOptions } from '@workbench/sdk'
+import { Dialog, UIConfirmProvider, type DiscardConfirm } from '@workbench/ui'
 import type { MountFn } from '../plugins/store'
 import type { PluginInfo } from '../plugins/types'
 import { openLink, type UiLink } from './live'
@@ -71,9 +71,14 @@ export function configureHostUI(c: HostUIConfig) {
 
 // ---------------------------------------------------------------- delegate (outside React)
 
+interface HostModalState extends ModalOptions {
+  id: number
+}
+
 interface Delegate {
   setConfirm: (state: ConfirmState | null) => void
   setDrawer: (updater: HostDrawerState | null | ((prev: HostDrawerState | null) => HostDrawerState | null)) => void
+  setModals: (updater: (prev: HostModalState[]) => HostModalState[]) => void
   notify: (msg: string, opts?: boolean | NotifyOptions) => void
 }
 
@@ -147,6 +152,24 @@ export function hostOpenReactDrawer(opts: HostDrawerOptions): () => void {
   return openDrawerState(`drawer-${drawerSeq++}`, { title: opts.title, subtitle: opts.subtitle, width: clampDrawerWidth(opts.width), render: opts.render }, opts.onClose)
 }
 
+let modalSeq = 1
+
+/** ctx.ui.openModal: a centered modal rendered at the root; returns its close function. */
+export function hostOpenModal(opts: ModalOptions): () => void {
+  const d = active
+  if (!d) return () => {}
+  const id = modalSeq++
+  let closed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    d.setModals((prev) => prev.filter((m) => m.id !== id))
+    opts.onClose?.()
+  }
+  d.setModals((prev) => [...prev, { ...opts, id, onClose: close }])
+  return close
+}
+
 export function hostOpenPluginDrawer(
   plugin: PluginInfo,
   opts: { title: string; subtitle?: string; width?: number; onClose?: () => void; mount: MountFn<{ close: () => void }> },
@@ -180,6 +203,7 @@ export interface ShellHostUIApi extends HostUIApi {
   confirm(opts: HostConfirmOptions): Promise<HostConfirmResult>
   openDrawer(opts: HostDrawerOptions): () => void
   toast(opts: string | HostToastOptions): void
+  openModal(opts: ModalOptions): () => void
 }
 
 /** ctx.ui of every module and plugin (stable). */
@@ -187,6 +211,7 @@ export const hostUI: ShellHostUIApi = {
   confirm: hostConfirm,
   openDrawer: hostOpenReactDrawer,
   toast: hostToast,
+  openModal: hostOpenModal,
 }
 
 // ---------------------------------------------------------------- provider
@@ -199,6 +224,18 @@ interface HostUIContextValue {
 }
 
 const HostUICtx = createContext<HostUIContextValue | null>(null)
+
+/**
+ * The ctx.ui.openModal / openDrawer stack for HostModalOutlet. Kept apart from HostUICtx so opening a
+ * modal does not re-render every useHostUI() consumer.
+ */
+interface HostOverlaysValue {
+  modals: HostModalState[]
+  drawer: HostDrawerState | null
+  closeDrawer: () => void
+  registerOutlet: () => () => void
+}
+const HostOverlaysCtx = createContext<HostOverlaysValue | null>(null)
 
 export function useHostUI(): ShellHostUIApi {
   const v = useContext(HostUICtx)
@@ -295,8 +332,9 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
     [],
   )
   const [drawerState, setDrawerState] = useState<HostDrawerState | null>(null)
+  const [modals, setModals] = useState<HostModalState[]>([])
   useEffect(() => {
-    const d: Delegate = { setConfirm: setConfirmState, setDrawer: setDrawerState, notify }
+    const d: Delegate = { setConfirm: setConfirmState, setDrawer: setDrawerState, setModals, notify }
     active = d
     return () => {
       if (active === d) active = null
@@ -304,14 +342,58 @@ export function HostUIProvider({ children, onNavigate }: { children: ReactNode; 
   }, [notify])
 
   const value = useMemo<HostUIContextValue>(() => ({ ui: hostUI, notify, confirm: setConfirmState }), [notify])
+  // A HostModalOutlet inside the shell's providers (live events, features…) renders module modals and
+  // drawers there; without one they render here.
+  const [outlets, setOutlets] = useState(0)
+  const registerOutlet = useCallback(() => {
+    setOutlets((n) => n + 1)
+    return () => setOutlets((n) => n - 1)
+  }, [])
+  const closeDrawer = useCallback(() => setDrawerState(null), [])
+  const overlays = useMemo<HostOverlaysValue>(() => ({ modals, drawer: drawerState, closeDrawer, registerOutlet }), [modals, drawerState, closeDrawer, registerOutlet])
   return (
     <HostUICtx.Provider value={value}>
-      <UIConfirmProvider confirm={discardConfirm}>
-        {children}
-        <ToastStack toasts={toasts} onDismiss={dismissToast} onOpenLink={openToastLink} onPause={pauseToasts} onResume={resumeToasts} />
-        <HostDrawer state={drawerState} onClose={() => setDrawerState(null)} />
-        <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
-      </UIConfirmProvider>
+      <HostOverlaysCtx.Provider value={overlays}>
+        <UIConfirmProvider confirm={discardConfirm}>
+          {children}
+          <ToastStack toasts={toasts} onDismiss={dismissToast} onOpenLink={openToastLink} onPause={pauseToasts} onResume={resumeToasts} />
+          {outlets === 0 && <HostOverlayStack {...overlays} />}
+          <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
+        </UIConfirmProvider>
+      </HostOverlaysCtx.Provider>
     </HostUICtx.Provider>
+  )
+}
+
+function HostOverlayStack({ modals, drawer, closeDrawer }: HostOverlaysValue) {
+  return (
+    <>
+      <HostDrawer state={drawer} onClose={closeDrawer} />
+      {modals.map((m) => (
+        <HostModal key={m.id} state={m} />
+      ))}
+    </>
+  )
+}
+
+/**
+ * Where ctx.ui.openModal / openDrawer content renders: put it inside the providers module UI relies on
+ * (WorkbenchShell does), so a contributed dialog can use live events, feature switches and the like.
+ */
+export function HostModalOutlet() {
+  const v = useContext(HostOverlaysCtx)
+  const register = v?.registerOutlet
+  useEffect(() => register?.(), [register])
+  return v ? <HostOverlayStack {...v} /> : null
+}
+
+/** One ctx.ui.openModal modal (its onClose removes it from the stack). */
+function HostModal({ state }: { state: HostModalState }) {
+  const close = state.onClose || (() => {})
+  if (state.chromeless) return <>{state.render({ close })}</>
+  return (
+    <Dialog title={state.title} description={state.description} maxWidth={state.width ?? 560} onClose={close}>
+      {state.render({ close })}
+    </Dialog>
   )
 }

@@ -12,7 +12,7 @@ Zero-business-coupling, white-label Go + React/Tailwind host kernel for building
   - Declarative home layout & catalog engine (`workspace`)
   - Permissioned cross-module Capability & Slot Broker (`broker`, `extensions`)
   - HTTP shell with DNS-rebinding/CSRF guards, trusted proxies, login rate limiter, idempotency middleware (`core`, `httpx`)
-  - Blank Host binary (`cmd/workbench-host`) with embedded SPA (`webui/dist`, < 250 KiB gzipped)
+  - Blank Host binary (`cmd/workbench-host`) with embedded SPA (`webui/dist`, < 260 KiB gzipped)
 - **Frontend Kernel Packages (`packages/`)**:
   - `@workbench/sdk` — TypeScript contracts (`WorkbenchModuleUI`, `WorkbenchModuleContext`, capabilities, slots, events)
   - `@workbench/ui` — Shared UI kit, motion hooks, and Tailwind v4 design tokens (`styles.css`)
@@ -26,6 +26,46 @@ go test ./...
 cd examples/starter-app && go test ./...
 make build-host
 ```
+
+## Service registry (v0.5)
+
+Modules reach each other only through declared capabilities, extension points and slots: no module
+imports another module's code, and the host wires nothing by hand.
+
+- **Self-registration (`host`)**: a module implements `host.Registrar`; `App.Register` hands it a
+  `host.Context` (store, events, tokens, AI, broker) and collects its sync metadata
+  (`syncer.MetaProvider`), home blocks and feature bindings (`module.FeatureBinder`). The
+  distribution's `main` only lists modules.
+- **Typed capabilities (`broker`)**: `broker.Capability[Req, Res]` descriptors live in each provider's
+  contract leaf package; providers `Provide` and consumers `Invoke` / `InvokeVoid` with the same
+  descriptor, and `Available` follows feature switches. Extension points (`CollectExtensions`)
+  aggregate many providers (e.g. calendar sources).
+- **Frontend**: `ctx.capabilities` / `useCapabilityAvailable`, declarative container slots
+  (`slash`, `block`, `selection`, `panel` — `useSlotSlashItems`, `useSlotBlocks`, `SlotPanels`) and
+  `ctx.ui.openModal` / `openDrawer` (rendered inside the shell's providers). `@workbench/ui` adds the
+  `markdown` and `datetime` sub-entries.
+- **Managed external connectors** (`extensions/connectors`, protocol `workbench-managed-v1`):
+  install a connector package from a GitHub release (sha256 verified) or a local `.tar.gz` / `.zip`
+  (Zip Slip guarded), preview before anything runs, and let the host run it — Unix socket or
+  loopback TCP, a per-launch token held only in memory, an allow-listed environment, process-group
+  stop, Linux parent-death signal, backoff restarts with a crash circuit breaker, rolling logs,
+  atomic versions with automatic rollback. The registration (source, repo, version) syncs; binaries,
+  sockets, tokens and logs never do. Installing and starting are refused unless
+  `Module.InstallAllowed` says so.
+
+### Upgrading from v0.4
+
+- Modules that used host-side adapters should implement `host.Registrar` and expose their
+  cross-module surface as capabilities in a contract package; `module.FeatureBinder` replaces
+  hand-written route gating.
+- `ext_connectors` gains `runtime_mode`, `install_source`, `source_repo`, `installed_version` and
+  `dynamic_connector_local` gains `managed_json`: call `Connectors().Migrate()` (or the connectors
+  module's own migration) on existing databases. External connectors' sync payloads are unchanged.
+- Set `connectors.Module.DataDir` so managed connectors get `<data>/connectors-data/<id>` and
+  `<data>/logs/connectors`; set `InstallAllowed` and gate `POST /connectors/managed/*` and
+  `POST /connectors/dynamic/{id}/managed` in your capability gate (the flagship uses
+  `connectors.install`).
+- The Blank Host gzip budget is 260 KiB (was 250).
 
 ## Frontend shell (v0.4)
 

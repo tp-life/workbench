@@ -36,6 +36,9 @@ type View struct {
 	GrantedPerms       []string          `json:"granted_perms"`
 	GrantedHosts       []string          `json:"granted_hosts"`
 	InstallHints       json.RawMessage   `json:"install_hints"`
+	// RuntimeMode is "managed" for connectors the host installs and runs itself ("" external).
+	RuntimeMode string       `json:"runtime_mode,omitempty"`
+	Managed     *ManagedView `json:"managed,omitempty"`
 
 	LocalState   string           `json:"local_state"`
 	TrustReason  string           `json:"trust_reason,omitempty"`
@@ -105,6 +108,7 @@ func (m *Module) view(e entry) View {
 		GrantedPerms: e.c.GrantedPerms, GrantedHosts: e.c.GrantedHosts, InstallHints: e.c.InstallHints,
 		LocalState: state, TrustReason: reason, EffectiveURL: e.effectiveURL(), PendingPerms: []string{}, PendingHosts: []string{},
 		CreatedAt: e.c.CreatedAt, UpdatedAt: e.c.UpdatedAt,
+		RuntimeMode: e.c.RuntimeMode, Managed: m.managedView(e),
 	}
 	switch state {
 	case StateEnabled:
@@ -479,6 +483,18 @@ func applyLocal(l *DynamicConnectorLocal, in localInput) error {
 		}
 		l.OverrideBaseURL = v
 	}
+	if l.RuntimeMode == runtimeManaged {
+		if in.RuntimeMode != nil && *in.RuntimeMode != runtimeManaged {
+			return errors.New("托管型连接器的运行方式不能修改（卸载后可改为接入远程地址）")
+		}
+		if in.OverrideBaseURL != nil && strings.TrimSpace(*in.OverrideBaseURL) != "" {
+			return errors.New("托管型连接器由面板分配地址，不能填写本机地址")
+		}
+		if in.ServiceRef != nil {
+			return errors.New("托管型连接器由面板主进程托管，不能绑定系统服务")
+		}
+		in.RuntimeMode, in.OverrideBaseURL, in.ServiceRef = nil, nil, nil
+	}
 	if in.RuntimeMode != nil {
 		switch *in.RuntimeMode {
 		case runtimeExternal, runtimeService:
@@ -597,7 +613,7 @@ func (m *Module) handleUpdateLocal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if e.c.Scope == ConnectorScopePerDevice && l.OverrideBaseURL == "" {
+	if e.c.Scope == ConnectorScopePerDevice && l.OverrideBaseURL == "" && l.RuntimeMode != runtimeManaged {
 		writeErr(w, http.StatusBadRequest, errors.New("每机一份的连接器需要填写本机地址"))
 		return
 	}
@@ -610,6 +626,11 @@ func (m *Module) handleUpdateLocal(w http.ResponseWriter, r *http.Request) {
 	}
 	m.embeds.revoke(e.c.ID) // address, trust or enablement may have changed: open embeds re-issue
 	m.retrust(r.Context(), e.c.ID, wasTrusted)
+	if l.RuntimeMode == runtimeManaged {
+		if all, err := m.loadAll(); err == nil {
+			m.startManaged(all) // enabling starts the process, disabling stops it
+		}
+	}
 	if ne, err := m.load(e.c.ID); err == nil {
 		if m.active(*ne) {
 			m.checkOne(r.Context(), *ne, false)
@@ -648,6 +669,10 @@ func (m *Module) handleTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	var in trustInput
 	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if e.c.RuntimeMode == runtimeManaged && !e.managed() {
+		writeErr(w, http.StatusConflict, errors.New("托管型连接器需要先在本机安装（从 GitHub 一键安装，或导入同一个压缩包）"))
 		return
 	}
 	l := DynamicConnectorLocal{ConnectorID: e.c.ID, Enabled: true, UINonce: 1}
@@ -748,6 +773,11 @@ func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if e.c.RuntimeMode == runtimeManaged {
+		// A managed connector's process and files belong to the panel: uninstall them with it.
+		// Its private data directory is kept unless the user ticked 「同时删除数据」.
+		m.removeManaged(*e, r.URL.Query().Get("purge_data") == "1")
 	}
 	if err := m.st.DeleteDynamicConnector(e.c.ID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)

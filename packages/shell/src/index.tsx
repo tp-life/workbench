@@ -37,10 +37,12 @@ export type { CapabilityBusPanelProps, CapabilityProbe } from './CapabilityBusPa
 export type { ModuleCollectionStat } from './ModuleDataPane'
 export {
   ConfirmModal,
+  HostModalOutlet,
   HostUIProvider,
   configureHostUI,
   hostConfirm,
   hostOpenPluginDrawer,
+  hostOpenModal,
   hostOpenReactDrawer,
   hostToast,
   hostUI,
@@ -61,7 +63,8 @@ export {
 } from './services/hostUI'
 export { WorkbenchBrokerRuntime, type BrokerCallAsOptions, type BrokerSnapshot, type SlotEntry } from './broker'
 export { useBrokerSnapshot, useSlotActionEntries, useSlotCardEntries } from './brokerHooks'
-export { SlotActionBar, SlotCardHost, type SlotActionBarProps, type SlotCardHostProps } from './SlotHost'
+export { SlotActionBar, SlotCardHost, SlotPanels, type SlotActionBarProps, type SlotCardHostProps, type SlotPanelsProps } from './SlotHost'
+export { useCapabilityAvailable, useDeclaredSlot, useSlotActions, useSlotBlocks, useSlotPanels, useSlotSlashItems } from './slotHooks'
 export { ModuleSidebarLayout, SidebarNav, type SidebarNavItem } from './ModuleSidebarLayout'
 export type { SyncSettingsPaneProps, SyncModuleMeta, SyncModuleCopy, SyncPaneCopy, SyncSettings, SyncConflictView } from './SyncSettingsPane'
 export { aiApi, streamSSE, streamEvents, MODEL_PRESETS, TTS_PRESETS, type AIVoicePreviewer, type AISettings, type AIProvider, type AIMessage } from './ai'
@@ -95,6 +98,12 @@ export { PluginMount } from './plugins/PluginMount'
 /** The plugin management panel as a lazy component (its own chunk; render it inside <Suspense>). */
 export const PluginsPanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/PluginsPanel').then((m) => ({ default: m.PluginsPanel })))
 export { ExtensionsPane, ExtensionHomeWidget, isExtensionBlock } from './plugins/kernelBridge'
+/** Managed connector UI (workbench-managed-v1) as lazy components (one chunk; render inside <Suspense>). */
+export const ManagedInstallWizardLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ManagedInstallWizard })))
+export const ManagedRuntimePanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ManagedRuntimePanel })))
+export const ManagedPendingPanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ManagedPendingPanel })))
+export const ConnectorSourceTabsLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ConnectorSourceTabs })))
+export type { ConnectorAddSource } from './plugins/ManagedConnectors'
 export {
   usePlugins,
   refreshPlugins,
@@ -122,6 +131,8 @@ export type {
   ConnectorInstallMethod,
   ConnectorServiceRefInfo,
   ConnectorServiceSpec,
+  ManagedConnectorInfo,
+  ManagedProcessInfo,
   NoteRefHandler,
   NoteRefItem,
   NoteSnapshotPayload,

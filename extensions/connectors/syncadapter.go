@@ -87,6 +87,12 @@ type connBase struct {
 	InstallHints       json.RawMessage   `json:"install_hints"`
 }
 
+type connManaged struct {
+	Source  string `json:"source"`
+	Repo    string `json:"repo,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
 type connSecrets struct {
 	Values   map[string]string `json:"values,omitempty"`
 	Redacted bool              `json:"redacted,omitempty"`
@@ -102,6 +108,9 @@ type connPayload struct {
 	Base    connBase    `json:"base"`
 	Secrets connSecrets `json:"secrets"`
 	Grants  connGrants  `json:"grants"`
+	// Managed is set for managed connectors only (absent keeps external payloads byte-identical);
+	// its own merge group, so an upgrade on one device and a rename on another both survive.
+	Managed *connManaged `json:"managed,omitempty"`
 }
 
 type connDataPayload struct {
@@ -111,7 +120,7 @@ type connDataPayload struct {
 	Secrets     connSecrets     `json:"secrets"`
 }
 
-var connGroups = []string{"base", "secrets", "grants"}
+var connGroups = []string{"base", "secrets", "grants", "managed"}
 
 var (
 	connIDRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,47}$`)
@@ -132,6 +141,9 @@ func connPayloadOf(c DynamicConnector, includeCredentials bool) connPayload {
 			ManifestPath: c.ManifestPath, AuthType: c.AuthType, AuthSettings: auth, InstallHints: compactJSON(c.InstallHints),
 		},
 		Grants: connGrants{Perms: sortedCopy(c.GrantedPerms), Hosts: sortedCopy(c.GrantedHosts)},
+	}
+	if c.RuntimeMode == RuntimeModeManaged {
+		p.Managed = &connManaged{Source: c.InstallSource, Repo: c.SourceRepo, Version: c.InstalledVersion}
 	}
 	if includeCredentials {
 		if len(c.Secrets) > 0 {
@@ -198,7 +210,8 @@ func connGroupHashes(p connPayload) map[string]string {
 	h1, _ := syncer.CanonicalHash(p.Base)
 	h2, _ := syncer.CanonicalHash(p.Secrets)
 	h3, _ := syncer.CanonicalHash(p.Grants)
-	return map[string]string{"base": h1, "secrets": h2, "grants": h3}
+	h4, _ := syncer.CanonicalHash(p.Managed)
+	return map[string]string{"base": h1, "secrets": h2, "grants": h3, "managed": h4}
 }
 
 func (a *ConnectorsAdapter) fieldHLCs(id string, p connPayload) map[string]string {
@@ -291,7 +304,7 @@ func (a *ConnectorsAdapter) connectorFor(entityID string) *DynamicConnector {
 }
 
 func validConnPayload(p connPayload, entityID string) bool {
-	return connIDRe.MatchString(p.ID) && DynamicConnectorSyncID(p.ID) == entityID && p.Base.BaseURL != ""
+	return connIDRe.MatchString(p.ID) && DynamicConnectorSyncID(p.ID) == entityID && (p.Base.BaseURL != "" || p.Managed != nil)
 }
 
 func toDynamicConnector(p connPayload) DynamicConnector {
@@ -300,6 +313,9 @@ func toDynamicConnector(p connPayload) DynamicConnector {
 		BaseURL: p.Base.BaseURL, ManifestPath: p.Base.ManifestPath, AuthType: p.Base.AuthType,
 		AuthSettings: map[string]string{}, Secrets: map[string]string{},
 		GrantedPerms: p.Grants.Perms, GrantedHosts: p.Grants.Hosts, InstallHints: p.Base.InstallHints,
+	}
+	if m := p.Managed; m != nil {
+		c.RuntimeMode, c.InstallSource, c.SourceRepo, c.InstalledVersion = RuntimeModeManaged, m.Source, m.Repo, m.Version
 	}
 	for k, v := range p.Base.AuthSettings {
 		c.AuthSettings[k] = v
@@ -527,6 +543,8 @@ func (a *ConnectorsAdapter) merge(rec syncer.ChangeRecord, rem connPayload, loca
 				merged.Secrets = lp.Secrets
 			case "grants":
 				merged.Grants = lp.Grants
+			case "managed":
+				merged.Managed = lp.Managed
 			}
 			if syncer.CompareHLC(locGroupHLC, newFields[g]) > 0 {
 				newFields[g] = locGroupHLC

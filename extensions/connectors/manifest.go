@@ -77,6 +77,91 @@ type Manifest struct {
 	HostPermissions []string               `json:"host_permissions"`
 	Services        []connector.ServiceRef `json:"services,omitempty"`
 	Install         *Install               `json:"install,omitempty"`
+	// Runtime declares a managed connector (workbench-managed-v1): the host installs the program
+	// from a package (GitHub release or local archive) and runs it as its own child process.
+	Runtime *ManagedRuntime `json:"runtime,omitempty"`
+}
+
+// ManagedProtocol is the managed connector launch protocol (environment, transports, ready line).
+const ManagedProtocol = "workbench-managed-v1"
+
+// ManifestFileNames are the offline manifest names a package (or a release) may carry, in order
+// of preference; the legacy name stays accepted.
+var ManifestFileNames = []string{"workbench-connector.json", "dashbord-connector.json"}
+
+// ManagedRuntime is the manifest's runtime section: how to launch the packaged program.
+type ManagedRuntime struct {
+	Protocol string `json:"protocol"`
+	// Repo is the GitHub repository releases are published to (owner/name; optional, recorded as
+	// the install source so other devices and upgrades can find the program again).
+	Repo string `json:"repo,omitempty"`
+	// Asset names the platform package of a release ({version} {os} {arch} {tag} placeholders).
+	Asset string   `json:"asset,omitempty"`
+	Bin   string   `json:"bin"`
+	Args  []string `json:"args,omitempty"`
+	// Transports the program can listen on (unix, tcp); Workbench picks preferred_transport when
+	// the platform supports it, else falls back.
+	Transports         []string `json:"transports,omitempty"`
+	PreferredTransport string   `json:"preferred_transport,omitempty"`
+	GracefulTimeoutSec int      `json:"graceful_timeout_sec,omitempty"`
+	ReadyTimeoutSec    int      `json:"ready_timeout_sec,omitempty"`
+}
+
+func (rt *ManagedRuntime) validate() error {
+	if rt.Protocol != ManagedProtocol {
+		return fmt.Errorf("runtime.protocol 只支持 %s", ManagedProtocol)
+	}
+	if rt.Repo != "" && !repoRe.MatchString(rt.Repo) {
+		return errors.New("runtime.repo 必须是 owner/name")
+	}
+	if rt.Asset != "" && !assetRe.MatchString(rt.Asset) {
+		return errors.New("runtime.asset 不合法")
+	}
+	if !binRe.MatchString(rt.Bin) || rt.Bin == "." || rt.Bin == ".." {
+		return errors.New("runtime.bin 不合法")
+	}
+	if len(rt.Args) > 32 {
+		return errors.New("runtime.args 最多 32 项")
+	}
+	for _, a := range rt.Args {
+		if len(a) > 512 || strings.ContainsRune(a, 0) {
+			return errors.New("runtime.args 含有不合法的参数")
+		}
+	}
+	if len(rt.Transports) == 0 {
+		rt.Transports = []string{"tcp"}
+	}
+	seen := map[string]bool{}
+	ts := []string{}
+	for _, t := range rt.Transports {
+		if t != "unix" && t != "tcp" {
+			return fmt.Errorf("runtime.transports 只支持 unix / tcp（%q）", t)
+		}
+		if !seen[t] {
+			seen[t] = true
+			ts = append(ts, t)
+		}
+	}
+	rt.Transports = ts
+	if rt.PreferredTransport == "" {
+		rt.PreferredTransport = ts[0]
+	}
+	if !seen[rt.PreferredTransport] {
+		return errors.New("runtime.preferred_transport 必须是 transports 之一")
+	}
+	if rt.GracefulTimeoutSec == 0 {
+		rt.GracefulTimeoutSec = 10
+	}
+	if rt.GracefulTimeoutSec < 1 || rt.GracefulTimeoutSec > 120 {
+		return errors.New("runtime.graceful_timeout_sec 须在 1–120 之间")
+	}
+	if rt.ReadyTimeoutSec == 0 {
+		rt.ReadyTimeoutSec = 20
+	}
+	if rt.ReadyTimeoutSec < 1 || rt.ReadyTimeoutSec > 300 {
+		return errors.New("runtime.ready_timeout_sec 须在 1–300 之间")
+	}
+	return nil
 }
 
 const maxManifestBytes = 256 << 10
@@ -212,6 +297,11 @@ func (m *Manifest) Validate() error {
 		}
 		if strings.TrimSpace(s.Name) == "" {
 			s.Name = s.Ref
+		}
+	}
+	if m.Runtime != nil {
+		if err := m.Runtime.validate(); err != nil {
+			return err
 		}
 	}
 	if m.Install != nil {

@@ -77,6 +77,12 @@ type Module struct {
 	ToolsDir       string
 	GOARCH         string
 	InstallAllowed func() bool
+	// Managed connectors (managed.go): DataDir holds run/ (sockets), logs/connectors/ and
+	// connectors-data/ (default: the parent of ToolsDir); Sup overrides the supervisor (tests).
+	DataDir string
+	Sup     *Supervisor
+	supOnce sync.Once
+	stages  map[string]*stagedPackage // staged packages waiting for confirmation (package_install.go)
 
 	mu        sync.Mutex
 	status    map[string]connector.Status
@@ -119,19 +125,25 @@ func (m *Module) Manifest() module.Manifest {
 	return module.Manifest{ID: m.ID(), Title: "外部连接器", Kind: module.KindSystem, Enabled: true, State: connector.StateOK}
 }
 
-// Start begins background health checks.
+// Start begins background health checks and starts this device's managed connectors.
 func (m *Module) Start() {
+	if list, err := m.loadAll(); err == nil {
+		module.Go(m.ID(), "managed-start", func() { m.startManaged(list) })
+	}
 	m.wg.Add(2)
 	go m.healthLoop()
 	go m.devLoop()
 }
 
+// Close stops the background loops and every managed connector process (graceful, then killed).
 func (m *Module) Close() error {
 	select {
 	case <-m.stop:
 	default:
 		close(m.stop)
 	}
+	m.supervisor().StopAll()
+	m.dropStages()
 	m.wg.Wait()
 	return nil
 }
@@ -191,6 +203,12 @@ func (m *Module) loadAll() ([]entry, error) {
 // effectiveURL is the address this device uses: the local override, else the shared address
 // (a per-device connector has none until the user enters this machine's address).
 func effectiveURL(c DynamicConnector, l *DynamicConnectorLocal) string {
+	if l != nil && l.RuntimeMode == runtimeManaged {
+		if l.Managed == nil {
+			return ""
+		}
+		return managedBaseURL(c.ID)
+	}
 	if l != nil && l.OverrideBaseURL != "" {
 		return l.OverrideBaseURL
 	}
@@ -286,6 +304,10 @@ func title(e entry) string {
 func (m *Module) privateOK() bool { return m.PrivateNetAllowed == nil || m.PrivateNetAllowed() }
 
 func (m *Module) transport() http.RoundTripper {
+	return managedRT{m: m, base: m.baseTransport()}
+}
+
+func (m *Module) baseTransport() http.RoundTripper {
 	if m.Transport != nil {
 		return m.Transport
 	}
@@ -412,6 +434,15 @@ type manifestResult struct {
 
 // fetchManifest pulls and validates the manifest from base (etag "" forces a full fetch).
 func (m *Module) fetchManifest(ctx context.Context, c DynamicConnector, base, etag string) (*manifestResult, error) {
+	if u, err := url.Parse(base); err == nil {
+		if id, ok := managedIDOf(u.Host); ok && id == c.ID {
+			res, err := m.localManifest(id)
+			if err == nil && etag != "" && res.etag == etag {
+				return &manifestResult{notModified: true, etag: etag}, nil
+			}
+			return res, err
+		}
+	}
 	if err := m.precheck(base); err != nil {
 		return nil, err
 	}
@@ -457,6 +488,9 @@ func (m *Module) fetchManifest(ctx context.Context, c DynamicConnector, base, et
 
 // checkHealth requests health_path (or the manifest) and reports a connector status.
 func (m *Module) checkHealth(ctx context.Context, e entry) connector.Status {
+	if st, ok := m.managedHealth(ctx, e); ok {
+		return st
+	}
 	base := e.effectiveURL()
 	if err := m.precheck(base); err != nil {
 		return connector.Status{State: connector.StateError, Message: err.Error()}
@@ -464,6 +498,13 @@ func (m *Module) checkHealth(ctx context.Context, e entry) connector.Status {
 	path := e.c.ManifestPath
 	if e.mf != nil && e.mf.HealthPath != "" {
 		path = e.mf.HealthPath
+	} else if e.managed() {
+		// The offline manifest is local; a running process without health_path is healthy.
+		st := connector.Status{State: connector.StateOK}
+		if e.mf != nil {
+			st.Version = e.mf.Version
+		}
+		return st
 	}
 	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
@@ -514,6 +555,7 @@ func (m *Module) checkAll(force bool) {
 		log.Printf("[extconn] 读取外部连接器失败: %v", err)
 		return
 	}
+	m.startManaged(list)
 	var wg sync.WaitGroup
 	for _, e := range list {
 		if !m.active(e) {
@@ -743,6 +785,7 @@ func (m *Module) Mount(r chi.Router) {
 	r.Post("/connectors/dynamic/{id}/embed", m.handleEmbedSession)
 	r.Post("/connectors/dynamic/{id}/sync-notify", m.handleSyncNotify)
 	m.mountInstall(r)
+	m.mountManaged(r)
 
 	r.HandleFunc("/x/{id}", m.handleProxy)
 	r.HandleFunc("/x/{id}/*", m.handleProxy)

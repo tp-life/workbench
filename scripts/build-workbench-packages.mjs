@@ -61,6 +61,12 @@ const externalDeps = [
   '@workbench/ui',
   '@workbench/ui/styles.css',
   '@workbench/shell',
+  // Peer dependencies of @workbench/ui/markdown (optional for hosts that never import that entry).
+  'marked',
+  'dompurify',
+  'lowlight',
+  'hast-util-to-html',
+  'highlight.js/*',
 ]
 
 const packages = [
@@ -68,7 +74,7 @@ const packages = [
   {
     name: '@workbench/ui',
     dir: path.join(repoRoot, 'packages/ui'),
-    entries: { index: 'src/index.tsx' },
+    entries: { index: 'src/index.tsx', markdown: 'src/markdown/index.ts', datetime: 'src/datetime/index.ts' },
     copyFiles: [['src/styles.css', 'dist/styles.css'], ['src/tokens.css', 'dist/tokens.css']],
   },
   {
@@ -133,6 +139,11 @@ try {
           react: [path.join(nmDir, '@types/react')],
           'react-dom': [path.join(nmDir, '@types/react-dom')],
           'lucide-react': [path.join(nmDir, 'lucide-react')],
+          marked: [path.join(nmDir, 'marked')],
+          dompurify: [path.join(nmDir, 'dompurify')],
+          lowlight: [path.join(nmDir, 'lowlight')],
+          'hast-util-to-html': [path.join(nmDir, 'hast-util-to-html')],
+          'highlight.js/*': [path.join(nmDir, 'highlight.js/*')],
         },
       },
       include: [path.join(pkg.dir, 'src/**/*')],

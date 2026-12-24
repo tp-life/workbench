@@ -32,6 +32,22 @@ type Describer interface {
 	SyncMeta() ModuleMeta
 }
 
+// RefreshEvent is an event published on the bus after remote changes were merged into a module,
+// so its pages reload (the "<module>.changed" live-refresh contract).
+type RefreshEvent struct {
+	Type    string
+	Summary string
+	Payload any
+}
+
+// MetaProvider is optionally implemented by compiled modules (next to Provider) to declare their
+// sync module metadata and the refresh events to publish after a merge, so the host needs no
+// hand-written per-module tables. App.Register collects it.
+type MetaProvider interface {
+	SyncMeta() ModuleMeta
+	SyncRefreshEvents() []RefreshEvent
+}
+
 // PendingPreviewer is optionally implemented by adapters whose remote changes are staged for the
 // user to preview and confirm instead of being applied directly (ApplyOpts.ApplyMode "preview").
 // The engine serves it at /api/sync/pending/{module}.
