@@ -289,7 +289,7 @@ func (badMod) Close() error     { return nil }
 func (badMod) Manifest() module.Manifest {
 	return module.Manifest{ID: "bad",
 		Consumes:   []module.ConsumedCapability{{ID: "ghost.thing.v1"}, {ID: "ghost.maybe.v1", Optional: true}, {ID: "not an id"}},
-		Subscribes: []string{"ghost.gone"},
+		Subscribes: []string{"bad.gone", "ghost.gone"},
 		Emits:      []module.EventSpec{{Type: "Bad Event"}}}
 }
 func (badMod) Register(h host.Context) error {
@@ -310,7 +310,7 @@ func TestValidateTopologyReportsProblems(t *testing.T) {
 	for _, want := range []string{
 		"bad consumes unregistered capability ghost.thing.v1",
 		`bad consumes malformed capability id "not an id"`,
-		"bad subscribes to ghost.gone, which no module emits",
+		"bad subscribes to bad.gone, which no module emits",
 		`bad emits malformed event type "Bad Event"`,
 		"capability other.steal.v1 is provided by bad outside its namespace",
 		"extension point nobody.items.v1 has contributions (bad) but no owner",
@@ -318,6 +318,9 @@ func TestValidateTopologyReportsProblems(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing problem %q in:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "ghost.gone") {
+		t.Errorf("subscription to an absent module reported: %s", got)
 	}
 	if strings.Contains(got, "ghost.maybe.v1") {
 		t.Errorf("optional consumption reported: %s", got)
@@ -363,3 +366,39 @@ func (m *manifestMod) ID() string                { return m.id }
 func (m *manifestMod) Mount(chi.Router)          {}
 func (m *manifestMod) Close() error              { return nil }
 func (m *manifestMod) Manifest() module.Manifest { return m.man }
+
+// prefMod contributes one singleton to the shared "preferences" module.
+type prefMod struct{}
+
+func (prefMod) ID() string       { return "prefmod" }
+func (prefMod) Mount(chi.Router) {}
+func (prefMod) Close() error     { return nil }
+func (prefMod) PrefSpecs() []syncer.PrefEntitySpec {
+	return []syncer.PrefEntitySpec{{ID: "prefmod_settings", Label: "设置", Order: 55,
+		Export: func(syncer.ExportOpts) (any, bool, error) { return map[string]int{"n": 1}, true, nil },
+		Apply:  func(json.RawMessage, syncer.ApplyOpts) (bool, error) { return true, nil },
+	}}
+}
+
+func TestRegisterCollectsPrefSpecs(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "pref-test", AppName: "PrefTest", DefaultAddr: "127.0.0.1:9614", DefaultDataDir: t.TempDir()}, WithoutSync())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if err := app.Register(prefMod{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.PrefSpecs(); len(got) != 1 || got[0].ID != "prefmod_settings" {
+		t.Fatalf("PrefSpecs = %+v", got)
+	}
+	var order []string
+	for _, sp := range app.Preferences().Specs() {
+		order = append(order, sp.ID)
+	}
+	// Sorted by Order between the kernel's layout (70) and anything below 55.
+	joined := strings.Join(order, ",")
+	if !strings.Contains(joined, "prefmod_settings,workbench_layout") {
+		t.Fatalf("preferences specs order: %s", joined)
+	}
+}
