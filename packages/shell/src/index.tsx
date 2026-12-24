@@ -104,6 +104,11 @@ export const ManagedRuntimePanelLazy = /* @__PURE__ */ lazy(() => import('./plug
 export const ManagedPendingPanelLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ManagedPendingPanel })))
 export const ConnectorSourceTabsLazy = /* @__PURE__ */ lazy(() => import('./plugins/ManagedConnectors').then((m) => ({ default: m.ConnectorSourceTabs })))
 export type { ConnectorAddSource } from './plugins/ManagedConnectors'
+// Dynamic connector list / detail / add wizard, for distributions with their own connectors center
+// (the kernel's extension center uses the same chunk).
+export const AddConnectorWizardLazy = /* @__PURE__ */ lazy(() => import('./plugins/DynamicConnectors').then((m) => ({ default: m.AddConnectorWizard })))
+export const DynamicConnectorDetailLazy = /* @__PURE__ */ lazy(() => import('./plugins/DynamicConnectors').then((m) => ({ default: m.DynamicConnectorDetail })))
+export const DynamicConnectorListItemLazy = /* @__PURE__ */ lazy(() => import('./plugins/DynamicConnectors').then((m) => ({ default: m.DynamicConnectorListItem })))
 export {
   usePlugins,
   refreshPlugins,
