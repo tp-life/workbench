@@ -31,10 +31,17 @@ type Module interface {
 	Close() error
 }
 
+// Starter is optionally implemented by resident modules that have background work to start
+// when the App runs (and tear down in Close), without supporting pause/resume via Stop.
+// Start must be idempotent.
+type Starter interface {
+	Start()
+}
+
 // Lifecycle is optionally implemented by modules with pausable background workers.
 // Start and Stop must be idempotent and safe to call repeatedly without leaking goroutines.
 type Lifecycle interface {
-	Start()
+	Starter
 	Stop()
 }
 
@@ -128,6 +135,26 @@ func FeatureOf(m Module) string {
 		}
 	}
 	return m.ID()
+}
+
+// FeatureFollower is optionally implemented by modules whose background Lifecycle (Start / Stop)
+// follows another feature's switch while their HTTP routes, Broker capabilities and manifest
+// stay ungated (e.g. a shared infrastructure module whose periodic polling pauses with a feature,
+// while sibling modules keep using its APIs). Compare FeatureBinder, which gates routes and
+// capabilities too.
+type FeatureFollower interface {
+	LifecycleFeatureID() string
+}
+
+// LifecycleFeatureOf returns the feature switch governing m's Lifecycle (Start / Stop):
+// FeatureFollower's answer if declared, else FeatureOf(m).
+func LifecycleFeatureOf(m Module) string {
+	if ff, ok := m.(FeatureFollower); ok {
+		if id := ff.LifecycleFeatureID(); id != "" {
+			return id
+		}
+	}
+	return FeatureOf(m)
 }
 
 // ConsumedCapability declares an upstream capability dependency.

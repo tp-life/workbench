@@ -140,17 +140,24 @@ func (m *Module) Manifest() module.Manifest {
 // (validation, sync outbox hooks and change events stay in one place).
 func (m *Module) SetAPIHandler(h http.Handler) { m.api = h }
 
-// Start runs the task janitor and clears stale staging directories.
+// Start runs the task janitor and clears stale staging directories. It is safe to call more than once.
 func (m *Module) Start() {
+	m.mu.Lock()
+	if m.stop != nil {
+		m.mu.Unlock()
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	m.stop, m.done = stop, done
+	m.mu.Unlock()
 	_ = os.RemoveAll(filepath.Join(m.dir, ".staging"))
-	m.stop, m.done = make(chan struct{}), make(chan struct{})
 	go func() {
-		defer close(m.done)
+		defer close(done)
 		t := time.NewTicker(janitorEvery)
 		defer t.Stop()
 		for {
 			select {
-			case <-m.stop:
+			case <-stop:
 				return
 			case <-t.C:
 				m.reapTasks(time.Now())
@@ -161,10 +168,13 @@ func (m *Module) Start() {
 }
 
 func (m *Module) Close() error {
-	if m.stop != nil {
-		close(m.stop)
-		<-m.done
-		m.stop = nil
+	m.mu.Lock()
+	stop, done := m.stop, m.done
+	m.stop, m.done = nil, nil
+	m.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-done
 	}
 	return nil
 }
