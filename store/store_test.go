@@ -405,3 +405,79 @@ func TestSyncStateAndConflictOriginHelpers(t *testing.T) {
 		t.Fatalf("FindSyncConflictOrigin: got %q err=%v", orig, err)
 	}
 }
+
+func TestMigrateModuleCacheUpSQL(t *testing.T) {
+	tableIn := func(t *testing.T, db *sql.DB, name string) bool {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+	dir := t.TempDir()
+	cip, err := crypto.LoadOrCreate(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	migs := []module.Migration{
+		{Version: 1, UpSQL: `CREATE TABLE IF NOT EXISTS demo_items (id TEXT PRIMARY KEY);`, CacheUpSQL: `CREATE TABLE IF NOT EXISTS demo_cache (k TEXT PRIMARY KEY);`},
+		{Version: 2, CacheUpSQL: `CREATE INDEX IF NOT EXISTS idx_demo_cache_k ON demo_cache(k);`},
+	}
+
+	t.Run("separate cache database", func(t *testing.T) {
+		main, err := Open(filepath.Join(dir, "a.db"), cip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer main.Close()
+		cache, err := Open(filepath.Join(dir, "a-cache.db"), cip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cache.Close()
+		st, err := Wrap(main.DB(), cip, WithCacheDB(cache.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MigrateModule("demo", migs); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if !tableIn(t, main.DB(), "demo_items") || tableIn(t, main.DB(), "demo_cache") {
+			t.Fatal("data tables belong in the main database, cache tables not")
+		}
+		if !tableIn(t, cache.DB(), "demo_cache") || tableIn(t, cache.DB(), "demo_items") {
+			t.Fatal("cache tables belong in the cache database")
+		}
+		if v, _ := st.ModuleSchemaVersion("demo"); v != 2 {
+			t.Fatalf("version = %d, want 2", v)
+		}
+		// The version is kept in the main database only.
+		if tableIn(t, cache.DB(), "_module_schema_versions") {
+			var n int
+			_ = cache.DB().QueryRow(`SELECT COUNT(*) FROM _module_schema_versions WHERE module_id='demo'`).Scan(&n)
+			if n != 0 {
+				t.Fatal("cache database recorded a module version")
+			}
+		}
+		// The namespace guard covers the cache database too.
+		err = st.MigrateModule("rogue", []module.Migration{{Version: 1, CacheUpSQL: `CREATE TABLE global_cache (id TEXT);`}})
+		if !errors.Is(err, ErrNamespaceViolation) {
+			t.Fatalf("expected ErrNamespaceViolation, got %v", err)
+		}
+	})
+
+	t.Run("no cache database", func(t *testing.T) {
+		st, err := Open(filepath.Join(dir, "b.db"), cip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.MigrateModule("demo", migs); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if !tableIn(t, st.DB(), "demo_items") || !tableIn(t, st.DB(), "demo_cache") {
+			t.Fatal("without a cache database both live in the main database")
+		}
+	})
+}

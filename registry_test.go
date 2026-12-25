@@ -402,3 +402,175 @@ func TestRegisterCollectsPrefSpecs(t *testing.T) {
 		t.Fatalf("preferences specs order: %s", joined)
 	}
 }
+
+// followerMod implements module.FeatureFollower: its lifecycle follows "pages" while its HTTP
+// routes, Broker capabilities and manifest stay ungated.
+type followerMod struct{ lifecycleCounter }
+
+func (m *followerMod) ID() string                 { return "infra" }
+func (m *followerMod) Close() error               { return nil }
+func (m *followerMod) LifecycleFeatureID() string { return "pages" }
+func (m *followerMod) Mount(r chi.Router) {
+	r.Get("/infra/ping", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+}
+func (m *followerMod) Register(h host.Context) error {
+	return h.Broker().Provide(h.ModuleID(), module.CapabilitySpec{ID: "infra.lookup.v1", Title: "查询"},
+		func(context.Context, broker.Caller, json.RawMessage) (any, error) { return map[string]bool{"ok": true}, nil })
+}
+
+// residentMod implements module.Starter (no Stop): started once when the App runs, in registration order.
+type residentMod struct {
+	id     string
+	mu     *sync.Mutex
+	order  *[]string
+	starts int
+}
+
+func (m *residentMod) ID() string       { return m.id }
+func (m *residentMod) Mount(chi.Router) {}
+func (m *residentMod) Close() error     { return nil }
+func (m *residentMod) Start() {
+	m.mu.Lock()
+	m.starts++
+	*m.order = append(*m.order, m.id)
+	m.mu.Unlock()
+}
+
+func TestFeatureFollowerAndResidentStarterLifecycle(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "follow-test", AppName: "FollowTest", DefaultAddr: "127.0.0.1:0", DefaultDataDir: t.TempDir()},
+		WithoutSync(), WithoutExtensions(),
+		WithFeatures(
+			features.Feature{ID: "pages", Title: "Pages", DefaultEnabled: true},
+			features.Feature{ID: "optional", Title: "Optional", DefaultEnabled: false},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	var orderMu sync.Mutex
+	var startOrder []string
+	resA := &residentMod{id: "res-a", mu: &orderMu, order: &startOrder}
+	resB := &residentMod{id: "res-b", mu: &orderMu, order: &startOrder}
+	pages := &pagesMod{}
+	follower := &followerMod{}
+	optMod := &struct {
+		manifestMod
+		lifecycleCounter
+	}{manifestMod: manifestMod{id: "optional", man: module.Manifest{ID: "optional", Title: "Optional"}}}
+
+	if err := app.Register(resA, pages, follower, optMod, resB); err != nil {
+		t.Fatal(err)
+	}
+
+	// BuildHandler binds FeatureFollower lifecycle to "pages" without gating its routes/capabilities.
+	h := app.BuildHandler()
+	if app.FeatureOf("infra") != "infra" {
+		t.Fatalf("FeatureOf(infra) = %q, want infra (not gated by FeatureBinder)", app.FeatureOf("infra"))
+	}
+	if module.LifecycleFeatureOf(follower) != "pages" {
+		t.Fatalf("LifecycleFeatureOf(infra) = %q, want pages", module.LifecycleFeatureOf(follower))
+	}
+
+	// Run starts resident Starters in registration order and enabled Lifecycles (each once), skipping disabled ones.
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	app.opts.startupLog = func(string) { close(ready) }
+	runErr := make(chan error, 1)
+	go func() { runErr <- app.Run(ctx) }()
+	<-ready
+
+	orderMu.Lock()
+	gotOrder := strings.Join(startOrder, ",")
+	startsA, startsB := resA.starts, resB.starts
+	orderMu.Unlock()
+	if gotOrder != "res-a,res-b" || startsA != 1 || startsB != 1 {
+		t.Fatalf("resident starts: order=%q startsA=%d startsB=%d", gotOrder, startsA, startsB)
+	}
+	if s, _ := pages.counts(); s != 1 {
+		t.Fatalf("pages starts = %d, want 1", s)
+	}
+	if s, _ := follower.counts(); s != 1 {
+		t.Fatalf("follower starts = %d, want 1", s)
+	}
+	if s, _ := optMod.counts(); s != 0 {
+		t.Fatalf("disabled optional module starts = %d, want 0", s)
+	}
+
+	// Turning "pages" OFF stops both pages and follower, while follower's HTTP route, Broker
+	// capability, and /api/modules manifest remain available.
+	if err := app.Features().Set("pages", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, stops := follower.counts(); stops != 1 {
+		t.Fatalf("follower stops after pages off = %d, want 1", stops)
+	}
+	if !app.ModuleEnabled("infra") || !broker.Available(app.Broker(), "infra.lookup.v1") {
+		t.Fatal("FeatureFollower capability should stay available when parent feature is off")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/infra/ping", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("FeatureFollower route with pages off = %d, want 204", rec.Code)
+	}
+	modRec := httptest.NewRecorder()
+	h.ServeHTTP(modRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/modules", nil))
+	var list struct {
+		Manifests []module.Manifest `json:"manifests"`
+	}
+	_ = json.Unmarshal(modRec.Body.Bytes(), &list)
+	for _, man := range list.Manifests {
+		if man.ID == "infra" && !man.Enabled {
+			t.Fatalf("FeatureFollower manifest disabled when pages off: %+v", man)
+		}
+	}
+
+	// Turning "pages" back ON restarts follower; toggling optional ON starts it.
+	if err := app.Features().Set("pages", true); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := follower.counts(); s != 2 {
+		t.Fatalf("follower starts after pages back on = %d, want 2", s)
+	}
+	if err := app.Features().Set("optional", true); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := optMod.counts(); s != 1 {
+		t.Fatalf("optional starts after toggle on = %d, want 1", s)
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not exit on cancel")
+	}
+}
+
+func TestFeatureFollowerSkippedWhenParentDisabledAtStartup(t *testing.T) {
+	app, err := New(BrandConfig{AppID: "follow-off", AppName: "FollowOff", DefaultAddr: "127.0.0.1:0", DefaultDataDir: t.TempDir()},
+		WithoutSync(), WithoutExtensions(),
+		WithFeatures(features.Feature{ID: "pages", Title: "Pages", DefaultEnabled: false}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	follower := &followerMod{}
+	if err := app.Register(follower); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	app.opts.startupLog = func(string) { cancel() }
+	if err := app.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if s, _ := follower.counts(); s != 0 {
+		t.Fatalf("follower started %d times when parent feature disabled at startup, want 0", s)
+	}
+}

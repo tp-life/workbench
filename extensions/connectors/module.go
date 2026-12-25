@@ -100,8 +100,9 @@ type Module struct {
 	syncExportChecked  atomic.Bool // whether exportAllWithCompleteness has run at least once
 	syncExportComplete atomic.Bool // whether all potentially sync-capable connectors answered /export 200
 
-	stop chan struct{}
-	wg   sync.WaitGroup
+	startOnce sync.Once
+	stop      chan struct{}
+	wg        sync.WaitGroup
 }
 
 var (
@@ -126,13 +127,16 @@ func (m *Module) Manifest() module.Manifest {
 }
 
 // Start begins background health checks and starts this device's managed connectors.
+// It is safe to call more than once.
 func (m *Module) Start() {
-	if list, err := m.loadAll(); err == nil {
-		module.Go(m.ID(), "managed-start", func() { m.startManaged(list) })
-	}
-	m.wg.Add(2)
-	go m.healthLoop()
-	go m.devLoop()
+	m.startOnce.Do(func() {
+		if list, err := m.loadAll(); err == nil {
+			module.Go(m.ID(), "managed-start", func() { m.startManaged(list) })
+		}
+		m.wg.Add(2)
+		go m.healthLoop()
+		go m.devLoop()
+	})
 }
 
 // Close stops the background loops and every managed connector process (graceful, then killed).

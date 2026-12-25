@@ -50,6 +50,7 @@ type Hub struct {
 	lastProgress map[string]time.Time
 	invPending   bool
 
+	startOnce sync.Once
 	stop      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -83,11 +84,13 @@ func New(st Store, bus *events.Bus) *Hub {
 	return h
 }
 
-// Start prunes old entries and begins processing events.
+// Start prunes old entries and begins processing events. It is safe to call more than once.
 func (h *Hub) Start() {
-	h.prune()
-	h.wg.Add(1)
-	go h.loop()
+	h.startOnce.Do(func() {
+		h.prune()
+		h.wg.Add(1)
+		go h.loop()
+	})
 }
 
 func (h *Hub) ID() string { return "activity" }

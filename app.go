@@ -598,7 +598,7 @@ func (a *App) BuildHandler() http.Handler {
 				rules = append(rules, cp.CapabilityRules()...)
 			}
 			if lc, ok := m.(module.Lifecycle); ok && !a.opts.hostLifecycle {
-				if fid := a.reg.feature(m.ID()); a.features.Has(fid) {
+				if fid := module.LifecycleFeatureOf(m); a.features.Has(fid) {
 					a.features.Bind(fid, lc)
 				}
 			}
@@ -609,6 +609,18 @@ func (a *App) BuildHandler() http.Handler {
 	return a.server.Router()
 }
 
+// lifecycleEnabled reports whether m's background work should start when the App runs:
+// m itself is enabled and, for a module.FeatureFollower, the feature its lifecycle follows is too.
+func (a *App) lifecycleEnabled(m module.Module) bool {
+	if !a.ModuleEnabled(m.ID()) {
+		return false
+	}
+	if fid := module.LifecycleFeatureOf(m); fid != m.ID() {
+		return a.ModuleEnabled(fid)
+	}
+	return true
+}
+
 // Run starts active modules, binds the HTTP server, and blocks until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
 	defer a.Close()
@@ -616,10 +628,11 @@ func (a *App) Run(ctx context.Context) error {
 	handler := a.BuildHandler()
 	if !a.opts.hostLifecycle {
 		for _, m := range a.mods {
-			if a.ModuleEnabled(m.ID()) {
-				if lc, ok := m.(module.Lifecycle); ok {
-					lc.Start()
-				}
+			if !a.lifecycleEnabled(m) {
+				continue
+			}
+			if st, ok := m.(module.Starter); ok {
+				st.Start()
 			}
 		}
 		a.activity.Start()
