@@ -159,8 +159,59 @@ func LifecycleFeatureOf(m Module) string {
 
 // ConsumedCapability declares an upstream capability dependency.
 type ConsumedCapability struct {
-	ID       string `json:"id"`
-	Optional bool   `json:"optional,omitempty"`
+	ID          string `json:"id"`
+	Optional    bool   `json:"optional,omitempty"`
+	Degradation string `json:"degradation,omitempty"`
+}
+
+// DeclarationMode controls how strictly the host enforces Manifest declarations at runtime.
+type DeclarationMode int
+
+const (
+	// DeclarationOff disables runtime declaration enforcement (default for backwards compatibility).
+	DeclarationOff DeclarationMode = iota
+	// DeclarationWarn logs a warning when a module uses an undeclared capability or host service.
+	DeclarationWarn
+	// DeclarationEnforce rejects undeclared cross-module/host calls at runtime (for dev and tests).
+	DeclarationEnforce
+)
+
+// HostRequirement declares a module's dependency on an optional, privileged or external host
+// platform service or capability gate (ubiquitous primitives like store/bus/broker/data_dir are omitted).
+type HostRequirement struct {
+	// Kind is "service" (ai, ai.asr, tokens, proxy, objstore, blob_channel, device_info)
+	// or "capability" (net.private, exec, local_build).
+	Kind        string `json:"kind"`
+	Name        string `json:"name"`
+	Optional    bool   `json:"optional,omitempty"`
+	Degradation string `json:"degradation,omitempty"`
+}
+
+// ExtensionContribution declares that this module contributes a handler to another module's extension point.
+type ExtensionContribution struct {
+	PointID     string `json:"point_id"`
+	Description string `json:"description,omitempty"`
+	Optional    bool   `json:"optional,omitempty"`
+}
+
+// SyncSurface summarizes a module's multi-device sync participation, introspected from SyncAdapter/SyncMeta.
+type SyncSurface struct {
+	ModuleID      string   `json:"module_id"`
+	Title         string   `json:"title,omitempty"`
+	DefaultOn     bool     `json:"default_on,omitempty"`
+	LocalOnly     bool     `json:"local_only,omitempty"`
+	HasBlobs      bool     `json:"has_blobs,omitempty"`
+	RefreshEvents []string `json:"refresh_events,omitempty"`
+}
+
+// ModuleSurface holds introspected external surfaces (routes, SQLite tables, sync) collected by the host.
+// Modules do not hand-write this field; the host populates it from Mount, Migrations and SyncMeta.
+type ModuleSurface struct {
+	RoutePrefixes []string     `json:"route_prefixes,omitempty"`
+	RouteCount    int          `json:"route_count,omitempty"`
+	MainTables    []string     `json:"main_tables,omitempty"`
+	CacheTables   []string     `json:"cache_tables,omitempty"`
+	Sync          *SyncSurface `json:"sync,omitempty"`
 }
 
 // SettingField declares a schema-driven module setting rendered in the Unified Settings Center.
@@ -224,6 +275,41 @@ type Manifest struct {
 	// topology check reports subscriptions nobody emits.
 	Emits      []EventSpec `json:"emits,omitempty"`
 	Subscribes []string    `json:"subscribes,omitempty"`
+	// RequiresHost declares optional/privileged/external host services and capability gates needed.
+	RequiresHost []HostRequirement `json:"requires_host,omitempty"`
+	// ContributesExtensions declares extension points owned by other modules that this module contributes to.
+	ContributesExtensions []ExtensionContribution `json:"contributes_extensions,omitempty"`
+	// Surface is populated automatically by the host from Mount, Migrations and SyncMeta.
+	Surface *ModuleSurface `json:"surface,omitempty"`
+}
+
+// Capability returns the declared CapabilitySpec with id, if present.
+func (m Manifest) Capability(id string) (CapabilitySpec, bool) {
+	for _, c := range m.Capabilities {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return CapabilitySpec{}, false
+}
+
+// MustCapability returns the declared CapabilitySpec with id, panicking if missing.
+// Modules use it in RegisterCapabilities so each capability spec is declared once in Manifest.
+func (m Manifest) MustCapability(id string) CapabilitySpec {
+	if c, ok := m.Capability(id); ok {
+		return c
+	}
+	panic("module " + m.ID + ": capability " + id + " not declared in Manifest().Capabilities")
+}
+
+// RequiresHostItem reports whether the manifest declares a host requirement of (kind, name).
+func (m Manifest) RequiresHostItem(kind, name string) bool {
+	for _, r := range m.RequiresHost {
+		if r.Kind == kind && r.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // Describer is optionally implemented by modules to provide a richer manifest.

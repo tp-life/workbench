@@ -95,6 +95,9 @@ type Server struct {
 	// NoSettings leaves out the kernel's /settings and /modules/{id}/toggle routes: the host keeps its
 	// own settings, and module enablement comes from the feature registry alone.
 	NoSettings bool
+	// ManifestEnricher, when set by workbench.App, returns the host-enriched Manifest (with
+	// broker-provided capabilities and introspected Surface) for GET /api/modules.
+	ManifestEnricher func(m module.Module, man module.Manifest) module.Manifest
 
 	mu           sync.RWMutex
 	sessions     map[string]time.Time
@@ -549,6 +552,9 @@ func (s *Server) handleListModules(w http.ResponseWriter, _ *http.Request) {
 		}
 		ids = append(ids, m.ID())
 		man := module.Describe(m)
+		if s.ManifestEnricher != nil {
+			man = s.ManifestEnricher(m, man)
+		}
 		if s.moduleSwitch(m) != "" {
 			man.Enabled = false
 			man.State = "disabled"

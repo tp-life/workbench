@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"sort"
@@ -35,6 +36,7 @@ var (
 	ErrCapabilityDenied      = errors.New("ERR_CAPABILITY_DENIED")
 	ErrCapabilityCycle       = errors.New("ERR_CAPABILITY_CYCLE")
 	ErrCapabilityTimeout     = errors.New("ERR_CAPABILITY_TIMEOUT")
+	ErrUndeclaredConsumer    = errors.New("ERR_UNDECLARED_CONSUMER")
 )
 
 var CapIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9_.]+\.v[1-9][0-9]*$`)
@@ -99,6 +101,8 @@ type Broker struct {
 	moduleEnabled    func(id string) bool
 	allowPrivExec    func() bool
 	hostCapCheck     func(hostCap string) error
+	declMode         module.DeclarationMode
+	consumerCheck    func(callerID, capabilityID string) bool
 }
 
 var (
@@ -150,6 +154,14 @@ func (b *Broker) Close() error { return nil }
 func (b *Broker) SetHostCapCheck(fn func(hostCap string) error) {
 	b.mu.Lock()
 	b.hostCapCheck = fn
+	b.mu.Unlock()
+}
+
+// SetConsumerCheck configures runtime enforcement of Manifest.Consumes for compiled module callers.
+func (b *Broker) SetConsumerCheck(mode module.DeclarationMode, fn func(callerID, capabilityID string) bool) {
+	b.mu.Lock()
+	b.declMode = mode
+	b.consumerCheck = fn
 	b.mu.Unlock()
 }
 
@@ -293,6 +305,8 @@ func (b *Broker) checkGates(ctx context.Context, caller Caller, capabilityID str
 	entry, exists := b.caps[capabilityID]
 	allowPriv := b.allowPrivExec
 	hostCapFn := b.hostCapCheck
+	declMode := b.declMode
+	consumerCheck := b.consumerCheck
 	b.mu.RUnlock()
 	if !exists {
 		return nil, ctx, fmt.Errorf("%w: %s is not registered", ErrCapabilityUnavailable, capabilityID)
@@ -304,6 +318,16 @@ func (b *Broker) checkGates(ctx context.Context, caller Caller, capabilityID str
 	}
 
 	compiledCaller := caller.Internal || caller.Kind == module.KindBuiltin || caller.Kind == module.KindSystem
+
+	// Declaration gate: compiled modules must declare consumed capabilities in Manifest.Consumes.
+	if declMode != module.DeclarationOff && compiledCaller && caller.ID != "" && caller.ID != "shell" && caller.ID != entry.providerID && consumerCheck != nil {
+		if !consumerCheck(caller.ID, capabilityID) {
+			if declMode == module.DeclarationEnforce {
+				return nil, ctx, fmt.Errorf("%w: module %q called %s without declaring it in Manifest.Consumes", ErrUndeclaredConsumer, caller.ID, capabilityID)
+			}
+			log.Printf("workbench: undeclared capability call: %s -> %s", caller.ID, capabilityID)
+		}
+	}
 
 	// Gate 2: Visibility boundary ("compiled_only" blocks runtime ESM plugins & external connectors).
 	if entry.spec.Visibility == "compiled_only" && !compiledCaller {

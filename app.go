@@ -71,6 +71,7 @@ type options struct {
 	proxyResolver func(context.Context) (string, error)
 	blobProvider  syncer.BlobChannelProvider
 	deviceInfo    func() (id, name string)
+	strictDecl    module.DeclarationMode
 }
 
 // WithoutSync disables the built-in multi-device sync engine (no /api/sync/* routes, no adapters driven).
@@ -269,8 +270,16 @@ func WithWorkspace(factory func(a *App) module.Module) Option {
 	return func(o *options) { o.workspace = factory }
 }
 
+// WithExtraHomeBlocks registers declarative home blocks from a distro.json manifest.
 func WithExtraHomeBlocks(blocks ...module.HomeBlockSpec) Option {
 	return func(o *options) { o.extraBlocks = append(o.extraBlocks, blocks...) }
+}
+
+// WithStrictDeclarations configures runtime enforcement of module Manifest declarations
+// (Consumes, RequiresHost) for compiled modules: DeclarationOff (default), DeclarationWarn,
+// or DeclarationEnforce (for dev and integration tests).
+func WithStrictDeclarations(mode module.DeclarationMode) Option {
+	return func(o *options) { o.strictDecl = mode }
 }
 
 // App is an assembled, isolated Workbench Host Kernel instance ready to register modules and serve HTTP.
@@ -401,6 +410,9 @@ func New(cfg BrandConfig, opts ...Option) (*App, error) {
 			ext.Data = o.moduleData
 		}
 		app.ext = ext
+	}
+	if app.broker != nil && o.strictDecl != module.DeclarationOff {
+		app.broker.SetConsumerCheck(o.strictDecl, app.isDeclaredConsumer)
 	}
 	return app, nil
 }
@@ -570,6 +582,7 @@ func (a *App) BuildHandler() http.Handler {
 		srv.Auth = a.opts.auth
 		srv.OriginGuard = a.opts.originGuard
 		srv.HealthExtender = a.opts.healthExt
+		srv.ManifestEnricher = a.enrichManifest
 		if a.opts.idempotency != nil {
 			srv.Idempotency = a.opts.idempotency
 		}

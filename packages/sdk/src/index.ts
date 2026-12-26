@@ -603,6 +603,50 @@ export interface WorkbenchPageProps {
 /** A module's rail / palette metadata: what a host needs to list it without loading its code. */
 export type WorkbenchModuleMeta = Pick<WorkbenchModuleUI, 'id' | 'title' | 'subtitle' | 'icon' | 'iconComponent' | 'group' | 'isNew' | 'mergedInto' | 'color'>
 
+export type DeclarationMode = 'off' | 'warn' | 'enforce'
+
+export interface FrontendCapabilitySpec {
+  id: string
+  title: string
+  description?: string
+}
+
+export interface FrontendConsumedCapability {
+  id: string
+  optional?: boolean
+  /** Whether this capability is provided by a frontend module or the backend broker. */
+  layer?: 'frontend' | 'backend'
+  degradation?: string
+}
+
+export interface FrontendSlotContributionSpec {
+  id: string
+  target: string
+  kind: SlotKind
+  title: string
+  description?: string
+}
+
+export interface FrontendHostServiceRequirement {
+  name: 'media' | 'blobs' | 'commands' | 'search' | 'events'
+  optional?: boolean
+  note?: string
+}
+
+/**
+ * Pure-metadata frontend declaration of a module (zero React/heavy imports): what capabilities and
+ * slots it provides, consumes and contributes to. Registered eagerly by the shell for settings UI
+ * topology and optional strict declaration gates without affecting lazy page code-splitting.
+ */
+export interface ModuleFrontendManifest {
+  id: string
+  provides?: FrontendCapabilitySpec[]
+  consumes?: FrontendConsumedCapability[]
+  slots?: Omit<DeclaredSlotSpec, 'ownerId'>[]
+  contributes?: FrontendSlotContributionSpec[]
+  hostServices?: FrontendHostServiceRequirement[]
+}
+
 export interface WorkbenchModuleUI {
   id: string
   title: string
@@ -617,6 +661,8 @@ export interface WorkbenchModuleUI {
   activationEvents?: string[]
   navItems?: NavItemSpec[]
   commands?: CommandSpec[]
+  /** Optional pure-metadata frontend declaration (provides, consumes, slots, contributes). */
+  manifest?: ModuleFrontendManifest
   /** Called once when the module is activated to register capabilities, background reminder listeners, or cross-module slot actions. */
   setup?: (ctx: WorkbenchModuleContext) => CleanupFn | void
   Page?: ComponentType<WorkbenchPageProps>

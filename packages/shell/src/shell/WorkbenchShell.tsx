@@ -29,6 +29,7 @@ import type { KernelSettingsEnv, SettingsCenterConfig, SettingsCenterProps, Sett
 import { createModuleContext, moduleEventsClient, publishModuleEvent, setModuleContextResolver } from './moduleContext'
 import { configureShellPluginHost } from './pluginHost'
 import { setSlotHostBroker } from '../SlotHost'
+import { getSlotHostBroker } from '../slotBroker'
 import { LockScreen } from './LockScreen'
 import { CornerDock } from './CornerDock'
 
@@ -294,6 +295,13 @@ function ModuleEventsBridge() {
 function ModuleActivation({ modules, ctxFor, module }: { modules: WorkbenchModuleUI[]; ctxFor: (id: string) => any; module: string }) {
   const { enabled, loaded } = useFeatures()
   const cleanups = useRef(new Map<string, () => void>())
+  useEffect(() => {
+    const broker = getSlotHostBroker()
+    if (!broker) return
+    for (const mod of modules) {
+      if (mod.manifest) broker.registerManifest(mod.manifest)
+    }
+  }, [modules])
   useEffect(() => {
     if (!loaded) return
     for (const mod of modules) {

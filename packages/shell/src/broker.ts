@@ -8,7 +8,9 @@ import type {
   CapabilityBrokerClient,
   CardSlotContribution,
   CleanupFn,
+  DeclarationMode,
   DeclaredSlotSpec,
+  ModuleFrontendManifest,
   PanelRenderProps,
   PanelSlotContribution,
   SlashSlotContribution,
@@ -91,6 +93,35 @@ export class WorkbenchBrokerRuntime {
   private listeners = new Set<() => void>()
   private isEnabledFn: (moduleId: string) => boolean
   private contextResolver: ((moduleId: string) => WorkbenchModuleContext) | null = null
+  private frontendManifests = new Map<string, ModuleFrontendManifest>()
+  private strictDeclarations: DeclarationMode = 'off'
+
+  registerManifest(manifest: ModuleFrontendManifest): void {
+    if (!manifest?.id) return
+    this.frontendManifests.set(manifest.id, manifest)
+    this.notify()
+  }
+
+  getFrontendManifest(id: string): ModuleFrontendManifest | undefined {
+    return this.frontendManifests.get(id)
+  }
+
+  getFrontendManifests(): ModuleFrontendManifest[] {
+    return Array.from(this.frontendManifests.values())
+  }
+
+  setStrictDeclarations(mode: DeclarationMode): void {
+    this.strictDeclarations = mode
+  }
+
+  private enforceDecl(moduleId: string, ok: boolean, message: string): void {
+    if (ok || this.strictDeclarations === 'off') return
+    if (!this.frontendManifests.has(moduleId)) return
+    if (this.strictDeclarations === 'enforce') {
+      throw new Error(`ERR_UNDECLARED_DECLARATION: ${message}`)
+    }
+    console.warn(`[workbench] ${message}`)
+  }
   private wakeCapability: ((capId: string) => Promise<void>) | null = null
   private wakeSlot: ((slotId: string) => void) | null = null
   private loaded = false
@@ -531,7 +562,14 @@ export class WorkbenchBrokerRuntime {
 
   clientFor(callerId: string): CapabilityBrokerClient {
     return {
-      provide: (capabilityId, handler) => this.provide(callerId, { id: capabilityId }, (input, meta) => handler(input, { callerId: meta.callerId })),
+      provide: (capabilityId, handler) => {
+        const man = this.frontendManifests.get(callerId)
+        if (man) {
+          const ok = (man.provides || []).some((p) => p.id === capabilityId)
+          this.enforceDecl(callerId, ok, `module "${callerId}" provided undeclared frontend capability "${capabilityId}"`)
+        }
+        return this.provide(callerId, { id: capabilityId }, (input, meta) => handler(input, { callerId: meta.callerId }))
+      },
       isAvailable: (capabilityId) => this.checkAvailableFor(callerId, capabilityId),
       onAvailabilityChange: (capabilityId, cb) => {
         let last = this.checkAvailableFor(callerId, capabilityId)
@@ -546,6 +584,11 @@ export class WorkbenchBrokerRuntime {
       },
       call: async (capabilityId, input, opts) => {
         if (!this.isModuleEnabled(callerId)) throw new Error(`ERR_CAPABILITY_UNAVAILABLE: caller ${callerId} is disabled`)
+        const man = this.frontendManifests.get(callerId)
+        if (man && !capabilityId.startsWith(`${callerId}.`)) {
+          const ok = (man.consumes || []).some((c) => c.id === capabilityId)
+          this.enforceDecl(callerId, ok, `module "${callerId}" called undeclared capability "${capabilityId}"`)
+        }
         return this.call(capabilityId, input, { callerId, timeoutMs: opts?.timeoutMs ?? 10_000 })
       },
       getTopology: () => this.getTopology(),
@@ -556,9 +599,16 @@ export class WorkbenchBrokerRuntime {
   /** Slot client of a module: contributions run / mount with the contributing module's context. */
   slotsFor(contributorId: string): SlotRegistryClient {
     const bind = (ownerId: string, fallback: WorkbenchModuleContext) => (this.contextResolver ? this.contextResolver(ownerId) : fallback)
+    const checkContrib = (ownerId: string, target: string, id: string) => {
+      const man = this.frontendManifests.get(ownerId)
+      if (!man) return
+      const ok = (man.contributes || []).some((c) => c.target === target && c.id === id)
+      this.enforceDecl(ownerId, ok, `module "${ownerId}" contributed undeclared item "${id}" to slot "${target}"`)
+    }
     return {
       contributeAction: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
+        checkContrib(ownerId, contribution.target, contribution.id)
         return this.contributeAction<ActionSlotContribution>({
           ...contribution,
           contributorId: ownerId,
@@ -571,6 +621,7 @@ export class WorkbenchBrokerRuntime {
       },
       contributeCard: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
+        checkContrib(ownerId, contribution.target, contribution.id)
         return this.contributeCard<CardSlotContribution>({
           ...contribution,
           contributorId: ownerId,
@@ -581,10 +632,18 @@ export class WorkbenchBrokerRuntime {
         this.touchSlot(targetSlot)
         return this.getCards<CardSlotContribution>(targetSlot, payload)
       },
-      declareSlot: (spec) => this.declareSlot(contributorId, spec),
+      declareSlot: (spec) => {
+        const man = this.frontendManifests.get(contributorId)
+        if (man) {
+          const ok = (man.slots || []).some((s) => s.id === spec.id)
+          this.enforceDecl(contributorId, ok, `module "${contributorId}" declared undeclared slot "${spec.id}"`)
+        }
+        return this.declareSlot(contributorId, spec)
+      },
       getSlot: (slotId) => this.getSlot(slotId),
       contributeSlash: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
+        checkContrib(ownerId, contribution.target, contribution.id)
         return this.contributeSlash<SlashSlotContribution>({
           ...contribution,
           contributorId: ownerId,
@@ -597,6 +656,7 @@ export class WorkbenchBrokerRuntime {
       },
       contributeBlock: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
+        checkContrib(ownerId, contribution.target, contribution.id)
         return this.contributeBlock({ ...(contribution as BlockSlotContribution), contributorId: ownerId })
       },
       getBlocks: (targetSlot) => {
@@ -605,6 +665,7 @@ export class WorkbenchBrokerRuntime {
       },
       contributePanel: (contribution) => {
         const ownerId = contributorId || contribution.contributorId
+        checkContrib(ownerId, contribution.target, contribution.id)
         const Inner = contribution.render
         // The panel renders with its contributor's context, whatever the container passes.
         const render = (props: PanelRenderProps) => createElement(Inner, { ...props, ctx: bind(ownerId, props.ctx) })
