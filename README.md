@@ -27,6 +27,23 @@ cd examples/starter-app && go test ./...
 make build-host
 ```
 
+## Documentation（中文接入文档）
+
+Complete onboarding, integration, and architecture documentation (aligned with **v0.5.2**) lives in [`docs/`](./docs/README.md) and [`AGENTS.md`](./AGENTS.md):
+
+| Doc | Topic |
+| --- | --- |
+| [docs/README.md](./docs/README.md) | 架构全景、文档导航与按角色阅读路径 |
+| [01. 快速上手](./docs/01-quickstart.md) | 10 分钟端到端跑通首个前后端模块（`host.Registrar` + `createWorkbenchApp`） |
+| [02. 启动、注册与宿主定制](./docs/02-app-and-host.md) | `BrandConfig`、`App.Register`、`FeatureBinder`/`FeatureFollower`、安全/API Tokens、`createWorkbenchHost` |
+| [03. 模块声明与互相接入](./docs/03-module-interop.md) | `broker.Capability`、`ExtensionPoint`、`events.Bus`、前端 `Context` v2 与 6 类声明式 Slot |
+| [04. UI 组件与 Shell 能力](./docs/04-ui-and-shell.md) | `@workbench/ui` 分类组件与 Design Tokens、`markdown`/`datetime`、首页工作台前后端双登记与设置中心 |
+| [05. AI 全栈接入与能力暴露](./docs/05-ai-integration.md) | `ai.Service`（LLM / `ai/anthropic` / ASR / TTS / SSE）、前端伴读与划词、向 AI 暴露模块能力 |
+| [06. 数据存储与多端同步](./docs/06-data-and-sync.md) | `store` 模块迁移与 `CacheUpSQL`、`moduledata`、`objstore`、`syncer` 多端 E2EE 同步 8 条实战铁律 |
+| [07. 插件与外部受管连接器](./docs/07-extensions-and-connectors.md) | 前端 ESM 插件（`onSlot:` 唤醒）、动态连接器与 `workbench-managed-v1` 受管连接器协议 |
+| [08. 测试、打包与生产发行版实践](./docs/08-testing-and-distribution.md) | `moduletest`、`synctest`、前后端契约校验、单二进制构建与脱敏版多模块发行版架构拆解 |
+| [AI Coding Agent 指南](./docs/ai-agent-guide.md) | 面向 AI 编程助手的接入规范、反模式与检查清单（另见根目录 [AGENTS.md](./AGENTS.md)） |
+
 ## Service registry (v0.5)
 
 Modules reach each other only through declared capabilities, extension points and slots: no module
