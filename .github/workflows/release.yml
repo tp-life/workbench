@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish release assets for (e.g. v0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Tag must start with 'v', got: $TAG" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Go tests and kernel boundary check
+        run: |
+          go test ./...
+          (cd ai/anthropic && go test ./...)
+          (cd examples/starter-app && go test ./...)
+          node scripts/check-kernel-boundary.mjs
+
+      - name: Install frontend package build toolchain
+        run: |
+          mkdir -p /tmp/wb-build
+          cd /tmp/wb-build
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund \
+            esbuild \
+            typescript \
+            @types/react \
+            @types/react-dom \
+            lucide-react \
+            marked \
+            dompurify \
+            @types/dompurify \
+            lowlight \
+            hast-util-to-html \
+            highlight.js
+
+      - name: Sync package versions to tag and build packages
+        env:
+          VER: ${{ steps.meta.outputs.ver }}
+          WORKBENCH_NODE_ROOT: /tmp/wb-build
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.VER;
+            for (const p of ["sdk", "ui", "shell"]) {
+              const fp = `packages/${p}/package.json`;
+              const pkg = JSON.parse(fs.readFileSync(fp, "utf8"));
+              pkg.version = ver;
+              if (pkg.peerDependencies) {
+                for (const k of ["@workbench/sdk", "@workbench/ui"]) {
+                  if (pkg.peerDependencies[k]) pkg.peerDependencies[k] = `^${ver}`;
+                }
+              }
+              fs.writeFileSync(fp, JSON.stringify(pkg, null, 2) + "\n");
+            }
+          '
+          node scripts/build-workbench-packages.mjs
+
+      - name: Pack npm tarballs and checksums
+        run: |
+          mkdir -p /tmp/wb-release
+          for p in sdk ui shell; do
+            (cd "packages/$p" && npm pack --pack-destination /tmp/wb-release)
+          done
+          (cd /tmp/wb-release && sha256sum *.tgz > SHA256SUMS.txt)
+          ls -lh /tmp/wb-release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/wb-release/* --clobber
+          else
+            gh release create "$TAG" /tmp/wb-release/* --title "$TAG" --generate-notes
+          fi
