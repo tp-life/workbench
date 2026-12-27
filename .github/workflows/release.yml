@@ -58,17 +58,16 @@ jobs:
           cd /tmp/wb-build
           npm init -y >/dev/null
           npm install --no-audit --no-fund \
-            esbuild \
+            esbuild@^0.25.0 \
             typescript@~5.8.3 \
-            @types/react \
-            @types/react-dom \
-            lucide-react \
-            marked \
-            dompurify \
-            @types/dompurify \
-            lowlight \
-            hast-util-to-html \
-            highlight.js
+            @types/react@^19.1.2 \
+            @types/react-dom@^19.1.2 \
+            lucide-react@^0.487.0 \
+            marked@^18.3.0 \
+            dompurify@^3.5.0 \
+            lowlight@^3.3.0 \
+            hast-util-to-html@^9.0.7 \
+            highlight.js@^11.12.0
 
       - name: Sync package versions to tag and build packages
         env:
