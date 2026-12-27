@@ -59,7 +59,7 @@ jobs:
           npm init -y >/dev/null
           npm install --no-audit --no-fund \
             esbuild \
-            typescript \
+            typescript@~5.8.3 \
             @types/react \
             @types/react-dom \
             lucide-react \
