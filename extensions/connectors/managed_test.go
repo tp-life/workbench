@@ -436,9 +436,17 @@ func shelfPackage(t *testing.T, version, mode string, perms []string) []byte {
 	})
 }
 
-// shortDir is a temp directory short enough for Unix socket paths (sun_path).
+// shortDir 为测试 t（*testing.T）创建足够短的 Unix 套接字目录并登记清理。
+// 返回真实绝对路径，解析目录或创建失败时终止测试。
 func shortDir(t *testing.T) string {
-	dir, err := os.MkdirTemp("/tmp", "wb")
+	t.Helper()
+	// macOS 的 /tmp 是符号链接，子进程的 Getwd 返回真实路径。
+	// 创建目录前先解析根路径，使进程工作目录和传入的环境变量可以直接比较。
+	root, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(root, "wb")
 	if err != nil {
 		t.Fatal(err)
 	}

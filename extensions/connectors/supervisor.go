@@ -171,8 +171,9 @@ func (s *Supervisor) Start(spec ProcSpec) error {
 	return err
 }
 
-// StartWait launches the connector and waits for its first launch: nil once it is ready, the
-// launch error otherwise (the connector is then left stopped, not restarted: upgrades roll back).
+// StartWait 按 spec（ProcSpec）启动连接器，用 ctx（context.Context）控制首次就绪等待。
+// 已经运行或成功就绪时返回 nil，取消时停止进程并返回上下文错误。
+// 首次启动失败时待旧进程清理完成再返回原错误，调用方可以立即重试或回滚。
 func (s *Supervisor) StartWait(ctx context.Context, spec ProcSpec) error {
 	first := make(chan error, 1)
 	p, err := s.start(spec, first)
@@ -184,6 +185,12 @@ func (s *Supervisor) StartWait(ctx context.Context, spec ProcSpec) error {
 	}
 	select {
 	case err := <-first:
+		if err != nil {
+			// runOnce 在监督循环设置停止状态、关闭日志之前就会报告启动失败。
+			// 此时立即重启会被 start 当作已有实例而忽略。只有首次失败才等待
+			// 当前实例退出，成功时循环仍需常驻，不能等待它结束。
+			<-p.done
+		}
 		return err
 	case <-ctx.Done():
 		s.Stop(spec.ID)
