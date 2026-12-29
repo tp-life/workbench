@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+/** 全局 AI 连接与语音配置。内核负责表单状态、持久化和错误提示，宿主可以组合朗读区的布局。 */
+import { useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, Headphones, Loader2, Sparkles, Square, Trash2 } from 'lucide-react'
 import type { LiveEventClient } from '@workbench/sdk'
 import { Field, Switch } from '@workbench/ui'
@@ -16,14 +17,47 @@ export interface AISettingsPaneProps {
   proxy?: { title: string; description: string }
   /** Enables the "save and listen" button for text-to-speech. */
   voicePreview?: AIVoicePreviewer
+  /**
+   * 可选的朗读区渲染函数。fields 是原始接口表单，configured 表示当前草稿是否有接口地址。
+   * 返回完整的朗读区节点。宿主可组合其他选项，接口校验、保存及错误处理仍由内核负责。
+   */
+  renderTTS?: (fields: ReactNode, configured: boolean) => ReactNode
   /** Who shares these settings, e.g. "阅读、笔记与插件共用". */
   usedBy?: string
   /** Host wording for the optional speech sections (what transcription and voices are used for). */
   labels?: { asrHint?: string; ttsTitle?: string; ttsHint?: string }
 }
 
-/** Shared AI model settings pane for the kernel /api/ai/* service. */
-export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, onSaved, proxy, voicePreview: previewVoice, usedBy, labels }: AISettingsPaneProps) {
+/**
+ * 组合朗读表单 children 和可选的宿主布局 renderTTS。configured 表示地址是否已填写，
+ * model、voice 和 labels 仅供默认摘要展示。返回朗读区域，宿主渲染异常由上层错误边界处理。
+ * 只传递表单节点和配置标志，宿主无需自行读取密钥或维护另一份设置草稿。
+ */
+function TTSSection({ children, renderTTS, labels, configured, model, voice }: Pick<AISettingsPaneProps, 'renderTTS' | 'labels'> & {
+  children: ReactNode
+  configured: boolean
+  model?: string
+  voice?: string
+}) {
+  if (renderTTS) return renderTTS(children, configured)
+  return (
+    <details className="group rounded-lg border border-hairline-soft bg-canvas px-3.5 py-2.5" open={configured}>
+      <summary className="cursor-pointer list-none text-[13px] font-medium text-ink">
+        {labels?.ttsTitle || '朗读声音（可选）'}
+        <span className="ml-2 text-[12px] font-normal text-muted">
+          {configured ? `已配置 · ${model || ''} · ${(voice || '').split(':').pop()}` : labels?.ttsHint || '朗读用的真人感声音；不配置时使用浏览器自带的声音'}
+        </span>
+      </summary>
+      {children}
+    </details>
+  )
+}
+
+/**
+ * 根据 AISettingsPaneProps 组合全局 AI 设置，返回加载占位或完整表单。
+ * 读取失败通过 onNotify 报告，保存、连接测试和试听失败在表单内展示。
+ */
+export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, onSaved, proxy, voicePreview: previewVoice, renderTTS, usedBy, labels }: AISettingsPaneProps) {
   const emitSettingsChanged = (_id: string) => onSaved?.()
   const confirm = (o: { title: string; description?: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void | Promise<void> }) => {
     const ask = confirmFn ? confirmFn(o) : Promise.resolve(window.confirm(o.description ? `${o.title}\n\n${o.description}` : o.title))
@@ -259,13 +293,7 @@ export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, o
         </div>
       </details>
 
-      <details className="group rounded-lg border border-hairline-soft bg-canvas px-3.5 py-2.5" open={Boolean(s.tts_base_url)}>
-        <summary className="cursor-pointer list-none text-[13px] font-medium text-ink">
-          {labels?.ttsTitle || '朗读声音（可选）'}
-          <span className="ml-2 text-[12px] font-normal text-muted">
-            {s.tts_base_url ? `已配置 · ${s.tts_model || ''} · ${(s.tts_voice || '').split(':').pop()}` : labels?.ttsHint || '朗读用的真人感声音；不配置时使用浏览器自带的声音'}
-          </span>
-        </summary>
+      <TTSSection renderTTS={renderTTS} labels={labels} configured={Boolean(s.tts_base_url)} model={s.tts_model} voice={s.tts_voice}>
         <div className="mt-3 space-y-3">
           <div className="flex flex-wrap gap-1.5">
             {TTS_PRESETS.map((p) => (
@@ -383,7 +411,7 @@ export function AISettingsPane({ onNotify: notify, confirm: confirmFn, events, o
             <span className="text-[12px] text-muted">只在朗读时调用，按句发送正在朗读的文字。</span>
           </div>
         </div>
-      </details>
+      </TTSSection>
 
       {result && (
         <div className={`flex items-start gap-2 rounded-md px-3 py-2 text-[12px] ${result.ok ? 'bg-tone-ok-soft text-tone-ok' : 'bg-tone-error-soft text-tone-error'}`}>

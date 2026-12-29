@@ -197,6 +197,12 @@ export function ArticleReader({ articleId, title, html }: { articleId: string; t
 
 ---
 
+### 2.5 在全局 AI 设置中组合朗读选项
+
+`@workbench/shell/settings` 导出的 `AISettingsPane` 默认展示可折叠的朗读接口表单。宿主可传入可选的 `renderTTS(fields, configured)` 来组合这一栏。将 `fields` 放入返回的布局即可保留原有的接口预设、密钥、保存与试听逻辑。切换分组时可隐藏表单，让输入框保持挂载。
+
+`configured` 表示当前草稿已填写接口地址，适合决定首次展开的分组。地址编辑过程中该值会变化，不能据此判断服务可用性或切换实际播放方式。宿主自行管理额外的服务，业务模块继续维护自己的播放偏好。布局入口不新增存储、同步或备份数据。
+
 ## 3. 插件与模块消费 AI 的解耦路径
 
 ### 3.1 前端 ESM 插件调用 AI（内核已内置 `ai:invoke`）
