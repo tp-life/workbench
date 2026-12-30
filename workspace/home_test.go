@@ -213,21 +213,21 @@ func TestHomeSummaryStaleWhileRevalidateAndInvalidate(t *testing.T) {
 	if r2.Summaries[0].Headline != "x" {
 		t.Fatalf("expected stale headline 'x', got %q", r2.Summaries[0].Headline)
 	}
-	// Wait for background refresh to complete.
+	// Wait for the background refresh to store the updated snapshot.
 	deadline := time.Now().Add(time.Second)
-	for mod.calls.Load() < 2 && time.Now().Before(deadline) {
+	var r3 *HomeResponse
+	for time.Now().Before(deadline) {
+		r3, err = h.Summary(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r3.Summaries[0].Headline == "xx" {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if mod.calls.Load() != 2 {
-		t.Fatalf("background refresh did not complete, calls=%d", mod.calls.Load())
-	}
-	// Next call serves the refreshed snapshot immediately.
-	r3, err := h.Summary(context.Background(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r3.Summaries[0].Headline != "xx" {
-		t.Fatalf("expected refreshed headline 'xx', got %q", r3.Summaries[0].Headline)
+	if mod.calls.Load() != 2 || r3 == nil || r3.Summaries[0].Headline != "xx" {
+		t.Fatalf("expected refreshed headline 'xx' (calls=2), got calls=%d headline=%q", mod.calls.Load(), r3.Summaries[0].Headline)
 	}
 
 	// Hard Invalidate forces synchronous recompute on the next call.
