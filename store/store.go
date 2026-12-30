@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -144,11 +145,26 @@ func Wrap(db *sql.DB, cipher *crypto.Cipher, opts ...WrapOption) (*Store, error)
 	return st, nil
 }
 
+func isMemorySQLitePath(p string) bool {
+	return p == "" || p == ":memory:" || strings.HasPrefix(p, "file::memory:")
+}
+
+func sqliteWALPoolSize() int {
+	n := runtime.NumCPU()
+	if n < 4 {
+		n = 4
+	}
+	if n > 8 {
+		n = 8
+	}
+	return n
+}
+
 func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -162,6 +178,11 @@ func Open(dbPath string, cipher *crypto.Cipher) (*Store, error) {
 	if err := st.migrateKernel(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if !isMemorySQLitePath(dbPath) {
+		pool := sqliteWALPoolSize()
+		db.SetMaxOpenConns(pool)
+		db.SetMaxIdleConns(pool)
 	}
 	return st, nil
 }

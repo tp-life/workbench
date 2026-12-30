@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowDown,
   ArrowLeft,
@@ -273,7 +274,10 @@ function PanelSkeleton({ rows = 3 }: { rows?: number }) {
 function RecentActivity({ label, active }: { label: (id: string) => string; active: boolean }) {
   const { setCenterOpen } = useLive()
   const [items, setItems] = useState<ActivityItem[] | null>(null)
-  const load = useCallback(async () => {
+  const lastLoaded = useRef(0)
+  const load = useCallback(async (force = false) => {
+    if (!force && lastLoaded.current > 0 && Date.now() - lastLoaded.current < 3_000) return
+    lastLoaded.current = Date.now()
     try {
       const page = await api<{ items: ActivityItem[] }>('/api/activity?limit=8')
       setItems(page.items)
@@ -282,14 +286,15 @@ function RecentActivity({ label, active }: { label: (id: string) => string; acti
     }
   }, [])
   useEffect(() => {
-    if (active) load()
+    if (active) void load(false)
   }, [active, load])
   useLiveEvent((m) => {
     if (m.seq && m.activity) {
       const a = m.activity
       setItems((prev) => [a, ...(prev || []).filter((x) => x.seq !== a.seq)].slice(0, 8))
     } else if (m.type === 'activity.read' || m.type === 'activity.cleared' || m.type === 'reset') {
-      load()
+      lastLoaded.current = 0
+      if (active) void load(true)
     }
   })
   return (
@@ -482,6 +487,19 @@ function HomePanel() {
 
 // ---------- page ----------
 
+function HomeHostMount({ host }: { host: HTMLElement }) {
+  const ref = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.appendChild(host)
+    return () => {
+      if (host.parentNode === el) el.removeChild(host)
+    }
+  }, [host])
+  return <div ref={ref} />
+}
+
 /** Workbench home page: every widget, alert bar, panel and module card participates in free layout positioning across the 12-col main grid and right 1/4 vertical sidebar. */
 export function HomeModule({ active }: { active: boolean }) {
   const { setModule, notify, authStatus, openConnectors } = useShell()
@@ -489,6 +507,11 @@ export function HomeModule({ active }: { active: boolean }) {
   const { summary, tasks, reloadSummary } = useLive()
   const metas = useSwitcherModules()
   const label = useModuleLabel()
+  const [everActive, setEverActive] = useState(active)
+  const host = useMemo(() => (typeof document === 'undefined' ? null : document.createElement('div')), [])
+  useEffect(() => {
+    if (active) setEverActive(true)
+  }, [active])
   const [draft, setDraftState] = useState<Draft | null>(null)
   const [saving, setSaving] = useState(false)
   const [dragId, setDragId] = useState<string | null>(null)
@@ -522,7 +545,8 @@ export function HomeModule({ active }: { active: boolean }) {
   const plugins = usePlugins()
   const { leadBlock: leadSpec, Banner } = shellHome()
   const leadId = leadSpec?.id || ''
-  const lead = (leadSpec?.useLead || noLead)(active)
+  const leadHidden = Boolean(leadId && summary?.layout.hidden?.includes(leadId))
+  const lead = (leadSpec?.useLead || noLead)(active && !!summary && !leadHidden)
 
   // 「不再显示」: hide the block through the normal layout (synced with the other layout settings).
   const dismissOnboarding = useCallback(async () => {
@@ -641,6 +665,7 @@ export function HomeModule({ active }: { active: boolean }) {
               plugin={p}
               widget={w}
               runtime={plugins.runtime[p.id]}
+              active={active}
               editing={editing}
               span={placeRef.current.spans[id] || span}
               inSide={placeRef.current.side.has(id)}
@@ -766,9 +791,12 @@ export function HomeModule({ active }: { active: boolean }) {
 
   useEffect(() => {
     if (active && window.location.hash !== '#home') window.history.replaceState(null, '', '#home')
-  }, [active])
+    if (!active && dragIdRef.current) clearDrag()
+  }, [active, clearDrag])
 
-  if (!active) return null
+  // Defer mounting until the home tab is visited at least once; afterwards keep its DOM tree alive
+  // in an off-screen portal host (mirroring KeptAlivePage) so returning to Home is instantaneous.
+  if (!everActive) return null
 
   const editing = draft !== null
   const showSide = editing || visibleSideIds.length > 0
@@ -1082,8 +1110,8 @@ export function HomeModule({ active }: { active: boolean }) {
     )
   }
 
-  return (
-    <ShellLayout nav={<HomePanel />}>
+  const content = (
+    <>
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -1563,6 +1591,21 @@ export function HomeModule({ active }: { active: boolean }) {
           )}
         </div>
       )}
-    </ShellLayout>
+    </>
+  )
+
+  if (!host) {
+    return active ? <ShellLayout nav={<HomePanel />}>{content}</ShellLayout> : null
+  }
+
+  return (
+    <>
+      {active && (
+        <ShellLayout nav={<HomePanel />}>
+          <HomeHostMount host={host} />
+        </ShellLayout>
+      )}
+      {createPortal(content, host)}
+    </>
   )
 }

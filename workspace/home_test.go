@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/tp-life/workbench/crypto"
@@ -161,5 +163,80 @@ func TestHomeFeatureGateKeepsSlots(t *testing.T) {
 	homeDo(t, r, http.MethodGet, "/workspace/layout", "", &l)
 	if got := strings.Join(l.Order, ","); got != "beta-chart,beta,alpha" {
 		t.Fatalf("slots not kept: %s", got)
+	}
+}
+
+type slowCountMod struct {
+	id    string
+	calls atomic.Int32
+	delay time.Duration
+}
+
+func (m *slowCountMod) ID() string       { return m.id }
+func (m *slowCountMod) Mount(chi.Router) {}
+func (m *slowCountMod) Close() error     { return nil }
+func (m *slowCountMod) Manifest() module.Manifest {
+	return module.Manifest{ID: m.id, Title: m.id}
+}
+func (m *slowCountMod) Summary(context.Context) (module.Summary, error) {
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	n := m.calls.Add(1)
+	return module.Summary{Headline: strings.Repeat("x", int(n))}, nil
+}
+
+func TestHomeSummaryStaleWhileRevalidateAndInvalidate(t *testing.T) {
+	st := openHomeStore(t)
+	mod := &slowCountMod{id: "alpha", delay: 40 * time.Millisecond}
+	h := NewHome(st, nil, mod)
+
+	// Cold call computes synchronously.
+	r1, err := h.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod.calls.Load() != 1 || r1.Summaries[0].Headline != "x" {
+		t.Fatalf("cold summary unexpected: calls=%d headline=%q", mod.calls.Load(), r1.Summaries[0].Headline)
+	}
+
+	// MarkStale serves the cached snapshot immediately and refreshes in the background.
+	h.MarkStale()
+	start := time.Now()
+	r2, err := h.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) >= 35*time.Millisecond {
+		t.Fatalf("MarkStale should return immediately (SWR), took %v", time.Since(start))
+	}
+	if r2.Summaries[0].Headline != "x" {
+		t.Fatalf("expected stale headline 'x', got %q", r2.Summaries[0].Headline)
+	}
+	// Wait for background refresh to complete.
+	deadline := time.Now().Add(time.Second)
+	for mod.calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mod.calls.Load() != 2 {
+		t.Fatalf("background refresh did not complete, calls=%d", mod.calls.Load())
+	}
+	// Next call serves the refreshed snapshot immediately.
+	r3, err := h.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Summaries[0].Headline != "xx" {
+		t.Fatalf("expected refreshed headline 'xx', got %q", r3.Summaries[0].Headline)
+	}
+
+	// Hard Invalidate forces synchronous recompute on the next call.
+	h.Invalidate()
+	r4, err := h.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r4.Summaries[0].Headline != "xxx" || mod.calls.Load() != 3 {
+		t.Fatalf("expected synchronous recompute after Invalidate, calls=%d headline=%q", mod.calls.Load(), r4.Summaries[0].Headline)
 	}
 }

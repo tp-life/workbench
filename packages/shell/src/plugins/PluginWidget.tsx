@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CloudDownload, Loader2, Plug, Puzzle } from 'lucide-react'
 import { useShell } from './host'
 import { PluginError, PluginMount } from './PluginMount'
@@ -14,6 +14,7 @@ export function PluginWidget({
   plugin: p,
   widget: w,
   runtime: rt,
+  active = true,
   editing,
   span,
   inSide,
@@ -21,16 +22,38 @@ export function PluginWidget({
   plugin: PluginInfo
   widget: Widget
   runtime?: PluginRuntime
+  active?: boolean
   editing: boolean
   span: number
   inSide: boolean
 }) {
   const { openConnectors } = useShell()
+  const [inView, setInView] = useState(false)
+  const cardRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
-    if (!editing && !SAFE_MODE && p.enabled && p.install_state === 'ready') {
+    if (!active || inView) return
+    const el = cardRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true)
+      return
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true)
+          io.disconnect()
+        }
+      },
+      { rootMargin: '200px 0px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [active, inView])
+  useEffect(() => {
+    if (active && inView && !editing && !SAFE_MODE && p.enabled && p.install_state === 'ready') {
       void ensurePluginActivated(p.id, `onWidget:${w.id}`)
     }
-  }, [editing, p.enabled, p.id, p.install_state, w.id])
+  }, [active, inView, editing, p.enabled, p.id, p.install_state, w.id])
   const mount = rt?.widgets[w.id]
   const conn = isConnector(p) ? p.connector : undefined
   let body: React.ReactNode
@@ -57,9 +80,9 @@ export function PluginWidget({
         <PluginError plugin={p} message={rt.error || '未知错误'} onRetry={() => void restartPlugin(p.id)} />
       </div>
     )
-  } else if (!mount) {
+  } else if (!inView || !mount) {
     body =
-      rt?.status === 'active' ? (
+      inView && rt?.status === 'active' ? (
         <div className="px-3 py-6 text-center text-[12px] text-muted">插件没有注册这个组件</div>
       ) : (
         <div className="flex h-24 items-center justify-center text-muted">
@@ -70,7 +93,7 @@ export function PluginWidget({
     body = <PluginMount plugin={p} mount={mount} data={{ span, inSide }} label={w.title} />
   }
   return (
-    <section className="ui-card flex h-full min-h-0 flex-col overflow-hidden">
+    <section ref={cardRef} className="ui-card flex h-full min-h-[180px] flex-col overflow-hidden">
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-hairline-soft bg-surface/50 px-4">
         <h3 className="flex min-w-0 items-center gap-2 text-[13px]">
           <span className="truncate">{w.title}</span>

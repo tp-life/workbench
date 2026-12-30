@@ -193,24 +193,42 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
   const authLost = useRef(onAuthLost)
   authLost.current = onAuthLost
 
-  // ---- summary (debounced) ----
+  // ---- summary (debounced & deduplicated) ----
   const summaryTimer = useRef<number | null>(null)
-  const loadSummary = useCallback(async () => {
-    try {
-      const s = await api<WorkspaceSummary>('/api/workspace/summary')
-      // Hosts without connector modules may omit the list.
-      setSummary({ ...s, summaries: s.summaries || [], connectors: s.connectors || [] })
-    } catch {
-      // keep the previous summary; the stream / fallback poll retries
+  const summaryInflight = useRef<Promise<void> | null>(null)
+  const lastSummaryAt = useRef(0)
+  const fetchSummary = useCallback((force = false): Promise<void> => {
+    if (!force) {
+      if (summaryInflight.current) return summaryInflight.current
+      if (lastSummaryAt.current > 0 && Date.now() - lastSummaryAt.current < 2_000) {
+        return Promise.resolve()
+      }
     }
+    let p: Promise<void> | null = null
+    p = (async () => {
+      try {
+        const s = await api<WorkspaceSummary>('/api/workspace/summary')
+        lastSummaryAt.current = Date.now()
+        // Hosts without connector modules may omit the list.
+        setSummary({ ...s, summaries: s.summaries || [], connectors: s.connectors || [] })
+      } catch {
+        // keep the previous summary; the stream / fallback poll retries
+      } finally {
+        if (summaryInflight.current === p) summaryInflight.current = null
+      }
+    })()
+    summaryInflight.current = p
+    return p
   }, [])
+  const loadSummary = useCallback(() => fetchSummary(false), [fetchSummary])
+  const reloadSummary = useCallback(() => fetchSummary(true), [fetchSummary])
   const refreshSummary = useCallback(() => {
     if (summaryTimer.current !== null) window.clearTimeout(summaryTimer.current)
     summaryTimer.current = window.setTimeout(() => {
       summaryTimer.current = null
-      loadSummary()
+      void fetchSummary(true)
     }, SUMMARY_DEBOUNCE)
-  }, [loadSummary])
+  }, [fetchSummary])
   useEffect(() => {
     const stop = startPolling(loadSummary, SUMMARY_FALLBACK_POLL)
     return () => {
@@ -245,9 +263,12 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
       if (typeof m.unread === 'number') setUnread(m.unread)
       switch (m.type) {
         case 'hello':
+          loadTasks()
+          void loadSummary()
+          break
         case 'reset':
           loadTasks()
-          loadSummary()
+          void reloadSummary()
           break
         case 'summary.invalidate':
           refreshSummary()
@@ -305,7 +326,7 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
       if (retry !== null) window.clearTimeout(retry)
       es?.close()
     }
-  }, [loadSummary, loadTasks, refreshSummary])
+  }, [loadSummary, reloadSummary, loadTasks, refreshSummary])
 
   const subscribe = useCallback((fn: Listener) => {
     listeners.current.add(fn)
@@ -315,8 +336,8 @@ export function LiveProvider({ children, onAuthLost }: { children: ReactNode; on
   }, [])
 
   const value = useMemo<LiveApi>(
-    () => ({ summary, refreshSummary, reloadSummary: loadSummary, tasks, unread, connected, subscribe, centerOpen, setCenterOpen }),
-    [summary, refreshSummary, loadSummary, tasks, unread, connected, subscribe, centerOpen],
+    () => ({ summary, refreshSummary, reloadSummary, tasks, unread, connected, subscribe, centerOpen, setCenterOpen }),
+    [summary, refreshSummary, reloadSummary, tasks, unread, connected, subscribe, centerOpen],
   )
   return <LiveContext.Provider value={value}>{children}</LiveContext.Provider>
 }

@@ -55,9 +55,18 @@ type Home struct {
 	// any home-only widget existed is upgraded (the user's order of other module cards is kept).
 	LegacyFixedBlocks []string
 
-	mu       sync.Mutex // serialises computation so concurrent requests share one result
-	cache    *HomeResponse
-	cachedAt time.Time
+	mu         sync.Mutex // guards cache, cachedAt, gen, inflight, refreshing
+	cache      *HomeResponse
+	cachedAt   time.Time
+	gen        uint64
+	inflight   *summaryCall
+	refreshing bool
+}
+
+type summaryCall struct {
+	done chan struct{}
+	resp *HomeResponse
+	err  error
 }
 
 // LayoutStore persists the home layout and the module rail order.
@@ -86,7 +95,10 @@ type HomeResponse struct {
 	GeneratedAt time.Time `json:"generated_at"`
 }
 
-const homeCacheTTL = 5 * time.Second
+const (
+	homeCacheTTL = 10 * time.Second
+	homeStaleTTL = 2 * time.Minute
+)
 
 // NewHome creates the home module. builtins are the host's first-party modules in rail order;
 // extras may be nil.
@@ -159,26 +171,100 @@ func (h *Home) Mount(r chi.Router) {
 	r.Put("/workspace/sidebar", h.handleSaveSidebar)
 }
 
-// Invalidate drops the cached summary (after layout changes, feature toggles and activity events).
+// Invalidate drops the cached summary so the next read recomputes synchronously (use after layout
+// changes, feature toggles, or extension installs/removals).
 func (h *Home) Invalidate() {
 	h.mu.Lock()
 	h.cache = nil
+	h.cachedAt = time.Time{}
+	h.gen++
+	h.refreshing = false
 	h.mu.Unlock()
 }
 
-// Summary returns the aggregated home state, cached for a few seconds unless fresh is set.
+// MarkStale marks the cached summary stale without dropping it: the next read returns the last
+// snapshot immediately and refreshes in the background (ideal for high-frequency activity events).
+func (h *Home) MarkStale() {
+	h.mu.Lock()
+	if h.cache != nil {
+		h.cachedAt = time.Now().Add(-homeCacheTTL - time.Second)
+		h.gen++
+		h.refreshing = false
+	}
+	h.mu.Unlock()
+}
+
+// Summary returns the aggregated home state. When fresh is false:
+//   - within homeCacheTTL, the cached response is returned immediately;
+//   - within homeStaleTTL, the cached response is returned immediately while a single coalesced
+//     background goroutine recomputes the summary (stale-while-revalidate);
+//   - on cold start or after Invalidate(), concurrent callers coalesce onto one synchronous compute.
 func (h *Home) Summary(ctx context.Context, fresh bool) (*HomeResponse, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !fresh && h.cache != nil && time.Since(h.cachedAt) < homeCacheTTL {
-		return h.cache, nil
+	gen := h.gen
+	if !fresh && h.cache != nil {
+		age := time.Since(h.cachedAt)
+		if age < homeCacheTTL {
+			resp := h.cache
+			h.mu.Unlock()
+			return resp, nil
+		}
+		if age < homeStaleTTL {
+			resp := h.cache
+			shouldRefresh := !h.refreshing
+			if shouldRefresh {
+				h.refreshing = true
+			}
+			h.mu.Unlock()
+			if shouldRefresh {
+				go func() {
+					bgCtx, cancel := context.WithTimeout(context.Background(), summaryTimeout+2*time.Second)
+					defer cancel()
+					next, err := h.compute(bgCtx)
+					h.mu.Lock()
+					if h.gen == gen {
+						if err == nil && next != nil {
+							h.cache = next
+							h.cachedAt = time.Now()
+						}
+						h.refreshing = false
+					}
+					h.mu.Unlock()
+				}()
+			}
+			return resp, nil
+		}
 	}
+	if !fresh && h.inflight != nil {
+		call := h.inflight
+		h.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.resp, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &summaryCall{done: make(chan struct{})}
+	if !fresh {
+		h.inflight = call
+	}
+	h.mu.Unlock()
+
 	resp, err := h.compute(ctx)
-	if err != nil {
-		return nil, err
+	call.resp, call.err = resp, err
+
+	h.mu.Lock()
+	if h.inflight == call {
+		h.inflight = nil
 	}
-	h.cache, h.cachedAt = resp, time.Now()
-	return resp, nil
+	if err == nil && resp != nil && h.gen == gen {
+		h.cache, h.cachedAt = resp, time.Now()
+		h.refreshing = false
+	}
+	h.mu.Unlock()
+	close(call.done)
+	return resp, err
 }
 
 // BlockEnabled reports whether a module or home-widget ID is enabled on this device, resolving
