@@ -629,7 +629,16 @@ func (m *Module) refresh(ctx context.Context, id string, force bool) error {
 	m.mu.Lock()
 	m.lastFetch[id] = now
 	m.mu.Unlock()
-	l := *e.l
+	// Reload local state so an in-flight fetchManifest never clobbers a concurrent managed upgrade.
+	latest, lerr := m.st.GetDynamicConnectorLocal(id)
+	if lerr != nil || latest == nil {
+		return lerr
+	}
+	if (e.l.Managed == nil) != (latest.Managed == nil) ||
+		(e.l.Managed != nil && latest.Managed != nil && e.l.Managed.Dir != latest.Managed.Dir) {
+		return nil
+	}
+	l := *latest
 	l.ManifestFetchedAt = &now
 	if res.notModified {
 		if force {
